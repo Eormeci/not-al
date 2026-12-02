@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not Al</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="side">
+  <header>
+    <span id="vault" title="Klasörü değiştir"></span>
+  </header>
+  <input id="filter" placeholder="Ara…  (Ctrl+P)" spellcheck="false">
+  <input id="ask" hidden spellcheck="false">
+  <nav id="tree" aria-label="Dosyalar"></nav>
+  <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
+</aside>
+<main id="workspace">
+ <section id="primary-pane" class="work-pane focused" aria-label="Birinci panel">
+  <div id="bar">
+    <div id="tabs"></div>
+    <span id="status"></span>
+    <span id="find" hidden>
+      <input id="q" placeholder="Bul…" spellcheck="false">
+      <span id="qn"></span>
+      <button id="qp" title="Önceki (Shift+Enter)">↑</button>
+      <button id="qd" title="Sonraki (Enter)">↓</button>
+      <button id="qx" title="Kapat (Esc)">✕</button>
+    </span>
+    <button id="mode" hidden></button>
+  </div>
+  <div id="view" class="view"><p class="empty">Soldan bir dosya seç ya da pencereye bir dosya sürükle.</p></div>
+ </section>
+ <section id="second-pane" class="work-pane" aria-label="İkinci panel" hidden>
+  <div class="pane-bar">
+    <div id="second-tabs" class="pane-tabs"></div>
+    <button id="second-mode" hidden></button>
+    <button id="close-pane" title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
+  </div>
+  <div id="second-view" class="view" tabindex="-1"></div>
+ </section>
+</main>
+<div id="fmt" hidden>
+  <div class="frow">
+    <button data-f="bold" title="Kalın (Ctrl+B)"><b>B</b></button>
+    <button data-f="italic" title="İtalik (Ctrl+I)"><i>I</i></button>
+    <button data-f="strike" title="Üstü çizili (Ctrl+Shift+S)"><s>S</s></button>
+    <button data-f="heading" title="Başlık (Ctrl+H)">H</button>
+    <button data-f="code" title="Satır içi kod (Ctrl+`)"><code>&lt;/&gt;</code></button>
+  </div>
+  <div class="fmt-section">
+    <button data-f="ul"><span aria-hidden="true">•</span> Madde listesi</button>
+    <button data-f="ol"><span aria-hidden="true">1.</span> Numaralı liste</button>
+    <button data-f="task"><span aria-hidden="true">☐</span> Görev listesi</button>
+    <button data-f="quote"><span aria-hidden="true">❝</span> Alıntı</button>
+    <button data-f="codeblock"><span aria-hidden="true">{}</span> Kod bloğu</button>
+    <button data-f="link"><span aria-hidden="true">↗</span> Bağlantı</button>
+    <button data-f="table"><span aria-hidden="true">▦</span> Tablo</button>
+    <button data-f="hr"><span aria-hidden="true">―</span> Ayırıcı</button>
+  </div>
+  <div class="fmt-section">
+    <button data-f="cut">Kes</button>
+    <button data-f="copy">Kopyala</button>
+    <button data-f="paste">Yapıştır</button>
+    <button data-f="all">Tümünü seç</button>
+  </div>
+  <div class="fmt-section fmt-layout">
+    <button data-split="side"><span aria-hidden="true">◫</span> Yan yana böl</button>
+    <button data-split="stack"><span aria-hidden="true">⬒</span> Alt alta böl</button>
+    <button data-split="close" hidden>Bölmeyi kapat</button>
+  </div>
+</div>
+<div id="menu" hidden>
+  <button data-act="note">Yeni not</button>
+  <button data-act="folder">Yeni klasör</button>
+  <div id="folder-colors" hidden>
+    <div>Klasör rengi</div>
+    <div class="swatches">
+      <button data-color="red" aria-label="Kırmızı" title="Kırmızı"></button>
+      <button data-color="orange" aria-label="Turuncu" title="Turuncu"></button>
+      <button data-color="green" aria-label="Yeşil" title="Yeşil"></button>
+      <button data-color="blue" aria-label="Mavi" title="Mavi"></button>
+      <button data-color="purple" aria-label="Mor" title="Mor"></button>
+      <button data-color="" aria-label="Varsayılan renk" title="Varsayılan renk">×</button>
+    </div>
+  </div>
+  <button data-act="rename">Yeniden adlandır</button>
+  <button data-act="trash">Sil</button>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
