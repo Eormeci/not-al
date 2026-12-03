@@ -74,6 +74,21 @@ const bullet = Decoration.replace({ widget: new TextWidget('•', 'cm-bullet') }
 const hrWidget = Decoration.replace({ widget: new TextWidget('', 'cm-hr') });
 const hidden = Decoration.replace({});
 
+// ---------- callout: > [!note] Başlık ----------
+export const CALLOUT = {
+  note: ['blue', 'Not'], info: ['blue', 'Bilgi'], todo: ['blue', 'Yapılacak'],
+  abstract: ['cyan', 'Özet'], summary: ['cyan', 'Özet'], tldr: ['cyan', 'Özet'],
+  tip: ['green', 'İpucu'], hint: ['green', 'İpucu'], important: ['cyan', 'Önemli'],
+  success: ['green', 'Başarılı'], check: ['green', 'Tamam'], done: ['green', 'Bitti'],
+  question: ['orange', 'Soru'], help: ['orange', 'Yardım'], faq: ['orange', 'SSS'],
+  warning: ['orange', 'Uyarı'], caution: ['orange', 'Dikkat'], attention: ['orange', 'Dikkat'],
+  failure: ['red', 'Başarısız'], fail: ['red', 'Başarısız'], missing: ['red', 'Eksik'],
+  danger: ['red', 'Tehlike'], error: ['red', 'Hata'], bug: ['red', 'Hata'],
+  example: ['purple', 'Örnek'], quote: ['gray', 'Alıntı'], cite: ['gray', 'Alıntı'],
+};
+export const calloutOf = type => CALLOUT[type.toLowerCase()] || ['blue', type.charAt(0).toUpperCase() + type.slice(1)];
+const CALLOUT_RE = /^(\s*>\s?)\[!([\w-]+)\][+-]?( ?)(.*)$/;
+
 // ---------- canlı önizleme ----------
 function livePreview(opts) {
   const build = view => {
@@ -131,7 +146,24 @@ function livePreview(opts) {
             }
             case 'Blockquote': {
               const a = doc.lineAt(node.from).number, b = doc.lineAt(node.to).number;
-              for (let l = a; l <= b; l++) out.push(Decoration.line({ class: 'cm-quote' }).range(doc.line(l).from));
+              const head = doc.line(a);
+              const cm = node.node.parent?.name !== 'Blockquote' && CALLOUT_RE.exec(head.text);
+              if (!cm) {
+                for (let l = a; l <= b; l++) out.push(Decoration.line({ class: 'cm-quote' }).range(doc.line(l).from));
+                return;
+              }
+              const [color, label] = calloutOf(cm[2]);
+              for (let l = a; l <= b; l++) {
+                out.push(Decoration.line({
+                  class: `cm-callout cm-co-${color}` + (l === a ? ' cm-co-title' : '') + (l === b ? ' cm-co-last' : ''),
+                }).range(doc.line(l).from));
+              }
+              if (!on(head.from)) {
+                // "[!note] " gizle; başlık yoksa türün adını göster
+                const ta = head.from + cm[1].length, tb = ta + cm[0].length - cm[1].length - cm[4].length;
+                if (cm[4].trim()) hide(ta, tb);
+                else out.push(Decoration.replace({ widget: new TextWidget(label, 'cm-co-label') }).range(ta, tb));
+              }
               return;
             }
             case 'QuoteMark':
@@ -274,35 +306,88 @@ class TableWidget extends WidgetType {
     const table = document.createElement('table');
     const heading = table.createTHead().insertRow();
     const body = table.createTBody();
-    this.rows[0].forEach(text => {
-      const cell = document.createElement('th');
-      cell.scope = 'col';
-      cell.textContent = text;
-      heading.append(cell);
+    this.rows.forEach((cells, r) => {
+      const row = r === 0 ? heading : body.insertRow();
+      cells.forEach((text, k) => {
+        const cell = document.createElement(r === 0 ? 'th' : 'td');
+        if (r === 0) cell.scope = 'col';
+        const field = document.createElement('label');
+        field.className = 'cm-table-cell';
+        const mirror = document.createElement('span');
+        mirror.setAttribute('aria-hidden', 'true');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.spellcheck = false;
+        input.setAttribute('aria-label', `Satır ${r + 1}, sütun ${k + 1}`);
+        input.value = mirror.textContent = text;
+        input.addEventListener('input', () => {
+          mirror.textContent = input.value;
+          const doc = view.state.doc;
+          const first = doc.lineAt(view.posAtDOM(wrapper)).number;
+          const line = doc.line(first + (r === 0 ? 0 : r + 1));
+          const part = pipeParts(line.text)?.[k];
+          if (!part || part.text === input.value.trim()) return;
+          let insert = input.value.trim().replace(/[\\|]/g, '\\$&');
+          // Boş kenar hücresi, dış ayraç olmadan tablonun sütun sayısını değiştirir.
+          if (!insert) {
+            if (!line.text.slice(0, part.from).trim()) insert = '| ' + insert;
+            if (!line.text.slice(part.to).trim()) insert += ' |';
+          }
+          view.dispatch({
+            changes: { from: line.from + part.from, to: line.from + part.to, insert },
+            userEvent: 'input.type',
+          });
+        });
+        input.addEventListener('keydown', event => {
+          if (event.key !== 'Enter' || event.isComposing) return;
+          event.preventDefault();
+          view.focus();
+        });
+        field.append(mirror, input);
+        cell.append(field);
+        row.append(cell);
+      });
     });
-    for (const cells of this.rows.slice(1)) {
-      const row = body.insertRow();
-      cells.forEach(text => { row.insertCell().textContent = text; });
-    }
     wrapper.append(edit, table);
     return wrapper;
   }
+
+  updateDOM(wrapper) {
+    const table = wrapper.querySelector('table');
+    if (table.rows.length !== this.rows.length || table.rows[0].cells.length !== this.rows[0].length) return false;
+    this.rows.forEach((cells, r) => cells.forEach((text, k) => {
+      const field = table.rows[r].cells[k].firstElementChild;
+      const [mirror, input] = field.children;
+      if (input !== wrapper.ownerDocument.activeElement || input.value.trim() !== text) {
+        input.value = mirror.textContent = text;
+      }
+    }));
+    return true;
+  }
+}
+
+function pipeParts(text) {
+  if (!text.includes('|')) return null;
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (text[i] === '\\' && (text[i + 1] === '|' || text[i + 1] === '\\')) {
+      i++;
+    } else if (i === text.length || text[i] === '|') {
+      const raw = text.slice(start, i);
+      const from = start + raw.length - raw.trimStart().length;
+      const to = Math.max(from, start + raw.trimEnd().length);
+      parts.push({ from, to, text: raw.trim().replace(/\\([\\|])/g, '$1') });
+      start = i + 1;
+    }
+  }
+  if (parts[0].text === '') parts.shift();
+  if (parts.at(-1)?.text === '') parts.pop();
+  return parts.length >= 2 ? parts : null;
 }
 
 function pipeCells(text) {
-  const line = text.trim();
-  if (!line.includes('|')) return null;
-  const cells = [''];
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '\\' && (line[i + 1] === '|' || line[i + 1] === '\\')) {
-      cells[cells.length - 1] += line[++i];
-    } else if (ch === '|') cells.push('');
-    else cells[cells.length - 1] += ch;
-  }
-  if (cells[0] === '') cells.shift();
-  if (cells.at(-1) === '') cells.pop();
-  return cells.length >= 2 ? cells.map(cell => cell.trim()) : null;
+  return pipeParts(text)?.map(part => part.text) ?? null;
 }
 
 function readTables(doc) {
@@ -407,7 +492,7 @@ export function createEditor(parent, opts) {
     }),
   ];
   if (opts.md) {
-    ext.push(markdown({ base: markdownLanguage }), syntaxHighlighting(style), livePreview(opts));
+    ext.push(markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts));
   }
   const view = new EditorView({ parent, state: opts.state ?? EditorState.create({ doc: opts.doc, extensions: ext }) });
 

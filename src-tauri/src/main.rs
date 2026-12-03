@@ -202,11 +202,25 @@ async fn move_entry(root: String, path: String, dir: String) -> R<String> {
 
 /// Silmek yerine kasadaki gizli `.cop` klasörüne taşır.
 #[tauri::command]
-async fn trash(root: String, path: String) -> R<()> {
+async fn trash(root: String, path: String) -> R<String> {
     let bin = Path::new(&root).join(".cop");
     fs::create_dir_all(&bin).map_err(e)?;
     let name = Path::new(&path).file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
-    fs::rename(&path, unique(&bin, &name)).map_err(e)
+    let to = unique(&bin, &name);
+    fs::rename(&path, &to).map_err(e)?;
+    Ok(s(&to))
+}
+
+/// Çöpe atılanı eski yerine geri koyar (aynı adda dosya varsa "ad 1" olur).
+#[tauri::command]
+async fn restore(from: String, to: String) -> R<String> {
+    let to = Path::new(&to);
+    let dir = to.parent().ok_or("geçersiz yol")?;
+    fs::create_dir_all(dir).map_err(e)?;
+    let name = to.file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
+    let dest = unique(dir, &name);
+    fs::rename(&from, &dest).map_err(e)?;
+    Ok(s(&dest))
 }
 
 /// Dışarıdan bir dosyayı `dir` içine kopyalar, yeni tam yolu döner.
@@ -241,8 +255,76 @@ async fn render_md(src: String) -> String {
     o.insert(Options::ENABLE_TASKLISTS);
     o.insert(Options::ENABLE_FOOTNOTES);
     let mut out = String::with_capacity(src.len() * 3 / 2);
-    html::push_html(&mut out, Parser::new_ext(&src, o));
+    html::push_html(&mut out, no_setext(&src, Parser::new_ext(&src, o).into_offset_iter()));
     out
+}
+
+// Alt satırı "---" / "===" olan paragraf başlığa dönmesin (editördeki gibi):
+// setext başlık paragraf olarak kalır, "---" yatay çizgi olur.
+fn no_setext<'a>(
+    src: &'a str,
+    it: impl Iterator<Item = (pulldown_cmark::Event<'a>, std::ops::Range<usize>)>,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
+    let mut setext: Vec<bool> = Vec::new();
+    let mut under = String::new();
+    it.flat_map(move |(ev, range)| -> Vec<Event<'a>> {
+        match ev {
+            Event::Start(Tag::Heading { .. }) => {
+                let text = &src[range.clone()];
+                let is = !text.trim_start().starts_with('#');
+                if is {
+                    under = text.trim_end().rsplit('\n').next().unwrap_or("").trim().to_string();
+                }
+                setext.push(is);
+                if is { vec![Event::Start(Tag::Paragraph)] } else { vec![ev] }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if setext.pop() != Some(true) {
+                    return vec![ev];
+                }
+                let u = std::mem::take(&mut under);
+                if u.starts_with('-') && u.len() >= 3 {
+                    vec![Event::End(TagEnd::Paragraph), Event::Rule]
+                } else {
+                    vec![Event::SoftBreak, Event::Text(CowStr::from(u)), Event::End(TagEnd::Paragraph)]
+                }
+            }
+            _ => vec![ev],
+        }
+    })
+}
+
+// ---------- kasa izleme: dışarıdan eklenen/silinen dosyalar ----------
+struct Watch(std::sync::Mutex<Option<notify::RecommendedWatcher>>);
+
+#[tauri::command]
+async fn watch_vault(app: tauri::AppHandle, root: String) -> R<()> {
+    use notify::{event::ModifyKind, EventKind, RecursiveMode, Watcher};
+    use tauri::Emitter;
+    let handle = app.clone();
+    let root = fs::canonicalize(root).map_err(e)?;
+    let watched_root = root.clone();
+    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        // yalnız ad/yapı değişiklikleri; içerik yazımları (otomatik kayıt) değil
+        let relevant = matches!(
+            ev.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any
+        );
+        let visible = ev.paths.iter().any(|p| {
+            p.strip_prefix(&watched_root).is_ok_and(|relative| {
+                !relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            })
+        });
+        if ev.need_rescan() || (relevant && visible) {
+            let _ = handle.emit("vault-changed", ());
+        }
+    })
+    .map_err(e)?;
+    w.watch(&root, RecursiveMode::Recursive).map_err(e)?;
+    *app.state::<Watch>().0.lock().map_err(e)? = Some(w);
+    Ok(())
 }
 
 // ---------- Excel / ODS ----------
@@ -478,13 +560,82 @@ async fn read_docx(path: String) -> R<String> {
     docx_to_html(&path)
 }
 
+// ---------- tüm dosyalarda arama (Ctrl+Shift+F) ----------
+
+#[derive(Serialize)]
+struct Hit {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+// JS'teki toLocaleLowerCase('tr') ile aynı: I→ı, İ→i; karakter sayısı korunur.
+fn fold(c: char) -> char {
+    match c {
+        'I' => 'ı',
+        'İ' => 'i',
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+#[tauri::command]
+async fn search_all(paths: Vec<String>, q: String) -> Vec<Hit> {
+    const TEXT: &[&str] = &["md", "markdown", "txt", "csv", "html", "htm", ""];
+    const MAX_HITS: usize = 1000;
+    const PER_FILE: usize = 50;
+    let q: Vec<char> = q.chars().map(fold).collect();
+    let mut out = Vec::new();
+    if q.is_empty() {
+        return out;
+    }
+    for path in paths {
+        let ext = Path::new(&path).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !TEXT.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if bytes.len() > 20_000_000 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut n = 0;
+        for (i, line) in text.lines().enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            let low: Vec<char> = chars.iter().map(|&c| fold(c)).collect();
+            let Some(at) = low.windows(q.len()).position(|w| w == q.as_slice()) else { continue };
+            // eşleşme çevresinden kısa bir parça
+            let from = at.saturating_sub(40);
+            let to = (at + q.len() + 80).min(chars.len());
+            let mut snip: String = chars[from..to].iter().collect();
+            snip = snip.trim().to_string();
+            if from > 0 {
+                snip.insert(0, '…');
+            }
+            if to < chars.len() {
+                snip.push('…');
+            }
+            out.push(Hit { path: path.clone(), line: i + 1, text: snip });
+            n += 1;
+            if n >= PER_FILE || out.len() >= MAX_HITS {
+                break;
+            }
+        }
+        if out.len() >= MAX_HITS {
+            break;
+        }
+    }
+    out
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(Watch(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             default_vault, list_tree, read_text, write_text, read_bytes, create_note, create_dir,
-            rename, move_entry, trash, import_file, save_attachment, render_md, read_sheet, read_docx
+            rename, move_entry, trash, import_file, save_attachment, render_md, read_sheet, read_docx,
+            search_all, restore, watch_vault
         ])
         .run(tauri::generate_context!())
         .expect("uygulama başlatılamadı");

@@ -1,7 +1,7 @@
 // Not Al — arayüz. Framework yok, sadece düz JS.
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
-import { createEditor } from './vendor/editor.js';
+import { createEditor, calloutOf } from './vendor/editor.js';
 
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
@@ -114,10 +114,25 @@ function flat(list = tree, acc = []) {
   return acc;
 }
 
+let treeSig = '';
 async function loadTree() {
-  tree = await invoke('list_tree', { root });
+  const dir = root;
+  const next = await invoke('list_tree', { root: dir });
+  if (root !== dir) return;
+  const sig = JSON.stringify(next);
+  tree = next;
+  if (sig === treeSig && treeEl.childElementCount) return;
+  treeSig = sig;
   renderTree();
 }
+
+// Kasa dışarıdan değişince (dosya atma, silme, yeniden adlandırma) ağacı yenile.
+let treeReload = 0;
+const vaultChanges = T.event.listen('vault-changed', () => {
+  clearTimeout(treeReload);
+  treeReload = setTimeout(() => loadTree().catch(() => {}), 250);
+});
+addEventListener('focus', () => { if (root) loadTree().catch(() => {}); });
 
 let treeFrame = 0;
 let treeRows;
@@ -275,6 +290,20 @@ treeEl.addEventListener('click', ev => {
   } else openFile(selected);
 });
 
+async function copyText(text, msg) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  say(msg);
+}
+
 let menuTarget;
 $('#side').addEventListener('contextmenu', ev => {
   if (ev.target.closest('input, #grip') || !root) return;
@@ -294,6 +323,9 @@ $('#side').addEventListener('contextmenu', ev => {
   for (const button of menuEl.querySelectorAll('[data-act="rename"], [data-act="trash"]')) {
     button.hidden = !path;
   }
+  const undoBtn = menuEl.querySelector('[data-act="undotrash"]');
+  undoBtn.hidden = !trashLog.length;
+  if (trashLog.length) undoBtn.textContent = `Silineni geri al (${base(trashLog.at(-1).from)})`;
   menuEl.hidden = false;
   menuEl.style.left = Math.max(0, Math.min(ev.clientX, innerWidth - menuEl.offsetWidth - 4)) + 'px';
   menuEl.style.top = Math.max(0, Math.min(ev.clientY, innerHeight - menuEl.offsetHeight - 4)) + 'px';
@@ -321,8 +353,10 @@ menuEl.addEventListener('click', async ev => {
   try {
     if (act === 'note') await newNote(dir);
     if (act === 'folder') await newDir(dir);
+    if (act === 'copypath') await copyText(path || dir, 'Yol kopyalandı');
     if (act === 'rename') await renameSelected();
     if (act === 'trash') await trashSelected();
+    if (act === 'undotrash') await undoTrash();
   } catch (error) { say(String(error), 0); }
 });
 
@@ -478,7 +512,10 @@ async function trashSelected() {
   const gone = t => t.path === sel || t.path.startsWith(sel + '/');
   const act = tabs[active];
   await flush();
-  await invoke('trash', { root, path: sel });
+  const bin = await invoke('trash', { root, path: sel });
+  trashLog.push({ from: sel, bin, root });
+  if (trashLog.length > 30) trashLog.shift();
+  store.set('trashLog', JSON.stringify(trashLog));
   for (const path of folderColors.keys()) if (gone({ path })) folderColors.delete(path);
   saveFolderColors();
   tabs = tabs.filter(t => !gone(t));
@@ -495,7 +532,22 @@ async function trashSelected() {
     disposeView(); current = null; active = -1;
     tabs.length ? activate(0) : (showEmpty(), saveTabs(), renderTabs());
   } else { active = tabs.indexOf(act); saveTabs(); renderTabs(); }
-  say('.cop klasörüne taşındı');
+  say('Silindi — geri almak için Ctrl+Z', 6000);
+}
+
+// Son silineni geri getirir (Ctrl+Z, düzenleyici dışındayken; ya da sağ tık menüsü).
+const trashLog = JSON.parse(store.get('trashLog') || '[]');
+async function undoTrash() {
+  const last = trashLog.pop();
+  store.set('trashLog', JSON.stringify(trashLog));
+  if (!last) return say('Geri alınacak silme yok');
+  try {
+    const path = await invoke('restore', { from: last.bin, to: last.from });
+    if (last.root === root) await loadTree();
+    selected = path;
+    updateTreeSelection();
+    say(`Geri getirildi: ${base(path)}`, 4000);
+  } catch (error) { say('Geri getirilemedi: ' + error, 0); }
 }
 
 $('#vault').onclick = async () => {
@@ -517,6 +569,11 @@ async function setRoot(dir) {
   tabs = []; active = -1;
   renderTabs();
   showEmpty();
+  treeSig = '';
+  try {
+    await vaultChanges;
+    if (root === dir) await invoke('watch_vault', { root: dir });
+  } catch (err) { console.warn('izleme:', err); }
   await loadTree();
 }
 
@@ -733,11 +790,22 @@ const RENDER = {
   },
 
   async csv(path, token, c = current, surface = view, isStale = stale) {
-    const text = await invoke('read_text', { path });
+    const queued = queuedSaves.get(path)?.text;
+    const text = queued != null ? String(queued) : await invoke('read_text', { path });
     if (isStale(token)) return;
-    const rows = parseCsv(text);
+    const sep = csvSep(text);
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const tail = /\r?\n$/.test(text) ? eol : '';
+    const rows = parseCsv(text, sep);
+    if (!rows.length) rows.push(['']);
     const max = 5000;
-    showSheets([{ name: base(path), rows: rows.slice(0, max), more: Math.max(0, rows.length - max) }], surface);
+    c.text = text;
+    // Hücreler düzenlenebilir; tüm satırlar (gösterilmeyenler dahil) geri yazılır.
+    const onEdit = () => {
+      c.text = rows.map(r => r.map(v => csvCell(v, sep)).join(sep)).join(eol) + tail;
+      scheduleSave(c);
+    };
+    showSheets([{ name: base(path), rows, shown: max, more: Math.max(0, rows.length - max) }], surface, onEdit);
   },
 
   async sheet(path, token, c = current, surface = view, isStale = stale) {
@@ -1104,6 +1172,33 @@ function openHref(dir, href) {
   followLink(dir, p);
 }
 
+// Önizlemede "> [!note] Başlık" alıntılarını renkli kutuya çevirir.
+function calloutify(rootEl) {
+  for (const bq of rootEl.querySelectorAll('blockquote')) {
+    const p = bq.firstElementChild;
+    if (p?.tagName !== 'P') continue;
+    const first = p.firstChild;
+    const m = first?.nodeType === 3 && /^\[!([\w-]+)\][+-]?[ \t]*([^\n]*)\n?/.exec(first.data);
+    if (!m) continue;
+    const [color, label] = calloutOf(m[1]);
+    first.data = first.data.slice(m[0].length);
+    const box = document.createElement('div');
+    box.className = 'callout co-' + color;
+    const title = document.createElement('div');
+    title.className = 'callout-title';
+    // başlık satırı: ilk metindeki satır sonuna kadar (satır içi biçimler varsa onlar da)
+    if (m[2].trim()) {
+      title.textContent = m[2].trim();
+    } else title.textContent = label;
+    const body = document.createElement('div');
+    body.className = 'callout-body';
+    body.append(...bq.childNodes);
+    if (!p.textContent.trim() && !p.querySelector('img')) p.remove();
+    box.append(title, body);
+    bq.replaceWith(box);
+  }
+}
+
 async function showPreview(note = current, surface = view) {
   note.editing = false;
   if (note.ed) note.tab.editorState = note.ed.state;
@@ -1116,6 +1211,7 @@ async function showPreview(note = current, surface = view) {
   const d = document.createElement('div');
   d.className = 'doc mdprev';
   d.innerHTML = html;
+  calloutify(d);
   fixLinks(d, dirname(note.path));
   d.addEventListener('click', ev => {
     if (!ev.target.closest('a, input') && !String(getSelection())) toggleMode(note, surface);
@@ -1257,6 +1353,11 @@ const FMT = {
   ol: ta => prefix(ta, '1. '),
   task: ta => prefix(ta, '- [ ] '),
   quote: ta => prefix(ta, '> '),
+  callout: ta => {
+    const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    const body = (sel || 'Metin').split('\n').map(l => '> ' + l).join('\n');
+    block(ta, '> [!note] Not\n' + body, 10, 3);
+  },
   codeblock: ta => {
     const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     block(ta, '```\n' + (sel || 'kod') + '\n```', 4, (sel || 'kod').length);
@@ -1385,7 +1486,7 @@ function onPaste(ev) {
 }
 
 // ---------- tablo (xlsx / csv) ----------
-function showSheets(sheets, surface = view) {
+function showSheets(sheets, surface = view, onEdit = null) {
   if (!sheets.length) { surface.innerHTML = '<p class="empty">Boş</p>'; return; }
   const tabs = document.createElement('div');
   tabs.className = 'tabs';
@@ -1395,17 +1496,50 @@ function showSheets(sheets, surface = view) {
     const s = sheets[i];
     const width = Math.max(0, ...s.rows.map(r => r.length));
     let h = '<table class="grid">';
-    s.rows.forEach((r, n) => {
-      h += `<tr><td class="n">${n + 1}</td>`;
-      for (let k = 0; k < width; k++) h += `<td>${esc(r[k] ?? '')}</td>`;
-      h += '</tr>';
-    });
+    const ce = onEdit ? ' contenteditable="plaintext-only" spellcheck="false"' : '';
+    const row = (r, n) => {
+      let t = `<tr><td class="n">${n + 1}</td>`;
+      for (let k = 0; k < width; k++) t += `<td${ce}>${esc(r[k] ?? '')}</td>`;
+      return t + '</tr>';
+    };
+    s.rows.slice(0, s.shown ?? s.rows.length).forEach((r, n) => { h += row(r, n); });
     h += '</table>';
     if (s.more) h += `<p class="more">… ${s.more} satır daha gösterilmedi</p>`;
     if (focusedView() === surface) hits = [];
     body.innerHTML = h;
     if (focusedView() === surface) refind();
   };
+  if (onEdit) {
+    body.classList.add('editable');
+    const cellPos = td => [td.parentElement.rowIndex, td.cellIndex - 1];
+    body.addEventListener('input', ev => {
+      const td = ev.target.closest?.('td');
+      if (!td || td.classList.contains('n')) return;
+      const [r, k] = cellPos(td);
+      const rows = sheets[0].rows;
+      while (rows[r].length <= k) rows[r].push('');
+      rows[r][k] = td.textContent.replace(/\r?\n/g, ' ');
+      onEdit();
+    });
+    body.addEventListener('keydown', ev => {
+      const td = ev.target.closest?.('td');
+      if (!td || ev.key !== 'Enter' || ev.isComposing) return;
+      ev.preventDefault();
+      const tr = td.parentElement;
+      const [r, k] = cellPos(td);
+      const rows = sheets[0].rows;
+      let next = ev.shiftKey ? tr.previousElementSibling : tr.nextElementSibling;
+      if (!next && !ev.shiftKey && r === rows.length - 1) {
+        // son satırda Enter: yeni satır ekle
+        rows.push(Array(Math.max(1, tr.cells.length - 1)).fill(''));
+        tr.insertAdjacentHTML('afterend', tr.outerHTML.replace(/<td contenteditable([^>]*)>[\s\S]*?<\/td>/g, '<td contenteditable$1></td>'));
+        next = tr.nextElementSibling;
+        next.cells[0].textContent = r + 2;
+        onEdit();
+      }
+      next?.cells[k + 1]?.focus();
+    });
+  }
   sheets.forEach((s, i) => {
     const b = document.createElement('button');
     b.textContent = s.name;
@@ -1417,10 +1551,14 @@ function showSheets(sheets, surface = view) {
   show(0);
 }
 
-function parseCsv(text) {
+function csvSep(text) {
   const first = text.slice(0, text.indexOf('\n') >>> 0);
   const cnt = ch => first.split(ch).length;
-  const sep = [';', '\t', ','].reduce((a, b) => (cnt(b) > cnt(a) ? b : a), ',');
+  return [';', '\t', ','].reduce((a, b) => (cnt(b) > cnt(a) ? b : a), ',');
+}
+const csvCell = (v, sep) => (v.includes(sep) || /["\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
+
+function parseCsv(text, sep = csvSep(text)) {
   const rows = [];
   let row = [], cell = '', q = false;
   for (let i = 0; i < text.length; i++) {
@@ -1444,23 +1582,22 @@ T.webview.getCurrentWebview().onDragDropEvent(async ev => {
   document.body.classList.remove('drop');
   if (p.type !== 'drop' || !p.paths?.length) return;
   try {
-    // md düzenlerken: dosyaları ekler/ klasörüne koy ve bağlantı ekle
-    if (focusedNote()?.kind === 'md' && focusedNote().editing) {
-      const note = focusedNote();
-      const ta = note.ed;
-      for (const src of p.paths) {
-        const abs = await invoke('import_file', { src, dir: dirname(note.path) + '/ekler' });
-        if (note === current || note === second) insert(ta, mdLink(abs, note.path) + '\n');
-      }
-      await loadTree();
-      return ta.refresh();
-    }
-    // aksi halde: kasaya kopyala ve aç
+    const note = focusedNote();
+    const editor = note?.kind === 'md' && note.editing ? note.ed : null;
+    const dir = targetDir();
     let last = null;
-    for (const src of p.paths) last = await invoke('import_file', { src, dir: targetDir() });
+    for (const src of p.paths) {
+      if (editor && ext(src) !== 'csv') {
+        const abs = await invoke('import_file', { src, dir: dirname(note.path) + '/ekler' });
+        if (note.ed === editor) insert(editor, mdLink(abs, note.path) + '\n');
+      } else {
+        last = await invoke('import_file', { src, dir });
+      }
+    }
     await loadTree();
-    if (last && (!ext(last) || KIND[ext(last)])) openFile(last);
-    else say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
+    if (note?.ed === editor) editor?.refresh();
+    if (last && (!ext(last) || KIND[ext(last)])) await openFile(last);
+    else if (last) say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
   } catch (e) { say(String(e), 0); }
 });
 
@@ -1700,18 +1837,147 @@ workspace.addEventListener('wheel', ev => {
   setZoom(zoom * (ev.deltaY < 0 ? 1.1 : 1 / 1.1));
 }, { passive: false });
 
+// ---------- tüm dosyalarda arama (Ctrl+Shift+F) ----------
+const gsEl = $('#gsearch'), gqEl = $('#gq'), ginfoEl = $('#ginfo'), gresEl = $('#gres');
+let gsSeq = 0, gsTimer = 0;
+
+function openGlobalSearch() {
+  document.body.classList.remove('noside');
+  document.body.classList.add('gsearch');
+  gsEl.hidden = false;
+  const ta = edOf();
+  const sel = ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : String(getSelection());
+  if (sel && !sel.includes('\n') && sel.length < 200) gqEl.value = sel;
+  gqEl.focus();
+  gqEl.select();
+  runGlobalSearch();
+}
+
+function closeGlobalSearch() {
+  ++gsSeq;
+  gsEl.hidden = true;
+  document.body.classList.remove('gsearch');
+  edOf()?.focus();
+}
+
+function hlSnippet(text, q) {
+  const l = low(text);
+  let out = '', i = 0;
+  for (let j = l.indexOf(q); j >= 0 && q; j = l.indexOf(q, i)) {
+    out += esc(text.slice(i, j)) + '<mark>' + esc(text.slice(j, j + q.length)) + '</mark>';
+    i = j + q.length;
+  }
+  return out + esc(text.slice(i));
+}
+
+async function runGlobalSearch() {
+  const seq = ++gsSeq;
+  const raw = gqEl.value.trim();
+  if (!raw) { gresEl.replaceChildren(); ginfoEl.textContent = ''; return; }
+  ginfoEl.textContent = 'Aranıyor…';
+  // kaydedilmemiş değişiklikler de bulunsun
+  await flush();
+  const res = await invoke('search_all', { paths: flat(), q: raw });
+  if (seq !== gsSeq) return;
+  const q = low(raw);
+  const frag = document.createDocumentFragment();
+  let last = null, files = 0;
+  for (const h of res) {
+    if (h.path !== last) {
+      last = h.path; files++;
+      const f = document.createElement('div');
+      f.className = 'gfile';
+      f.dataset.path = h.path;
+      const rel = h.path.startsWith(root + '/') ? h.path.slice(root.length + 1) : h.path;
+      const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+      f.innerHTML = esc(base(h.path)) + (dir ? ` <small>${esc(dir)}</small>` : '');
+      f.title = h.path;
+      frag.append(f);
+    }
+    const r = document.createElement('div');
+    r.className = 'ghit';
+    r.dataset.path = h.path;
+    r.dataset.line = h.line;
+    r.innerHTML = `<span class="ln">${h.line}</span><span class="tx">${hlSnippet(h.text, q)}</span>`;
+    frag.append(r);
+  }
+  gresEl.replaceChildren(frag);
+  gresEl.scrollTop = 0;
+  ginfoEl.textContent = res.length
+    ? `${files} dosyada ${res.length}${res.length >= 1000 ? '+' : ''} sonuç`
+    : 'Sonuç yok';
+}
+
+// Sonuca tıklayınca: dosyayı aç, Ctrl+F'yi aynı kelimeyle doldur, o satırdaki eşleşmeye git.
+async function openGlobalHit(path, line) {
+  const raw = gqEl.value.trim();
+  await openFile(path);
+  if (focusedNote()?.path !== path) return;
+  qEl.value = raw;
+  findEl.hidden = false;
+  await runFind();
+  const ta = edOf();
+  if (ta && line && hits.length) {
+    let off = 0, n = 1;
+    const v = ta.value;
+    while (n < line) { const k = v.indexOf('\n', off); if (k < 0) break; off = k + 1; n++; }
+    const k = hits.findIndex(h => h.range[1] > off);
+    if (k >= 0) { hitIdx = k; showHit(true); }
+  }
+}
+
+gqEl.addEventListener('input', () => {
+  clearTimeout(gsTimer);
+  gsTimer = setTimeout(runGlobalSearch, 200);
+});
+gqEl.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeGlobalSearch(); }
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    clearTimeout(gsTimer);
+    const first = gresEl.querySelector('.ghit');
+    if (first) openGlobalHit(first.dataset.path, +first.dataset.line);
+    else runGlobalSearch();
+  }
+});
+gresEl.addEventListener('click', ev => {
+  const r = ev.target.closest('.ghit, .gfile');
+  if (!r) return;
+  for (const x of gresEl.querySelectorAll('.sel')) x.classList.remove('sel');
+  openGlobalHit(r.dataset.path, +r.dataset.line || 0);
+});
+
+// ---------- orta tuşla yapıştırmayı kapat ----------
+// Linux'ta tekerleğe basınca seçili metin yapıştırılıyor; yanlışlıkla olmasın.
+let middleAt = 0;
+for (const type of ['mousedown', 'mouseup', 'auxclick']) {
+  addEventListener(type, ev => {
+    if (ev.button !== 1) return;
+    middleAt = Date.now();
+    ev.preventDefault();
+  }, true);
+}
+addEventListener('paste', ev => {
+  if (Date.now() - middleAt < 500) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+}, true);
+addEventListener('beforeinput', ev => {
+  if (ev.inputType === 'insertFromPaste' && Date.now() - middleAt < 500) ev.preventDefault();
+}, true);
+
 // ---------- kısayollar ----------
 document.addEventListener('keydown', ev => {
   const mod = ev.ctrlKey || ev.metaKey;
   const k = ev.key.toLowerCase();
-  const typing = ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT';
-  if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
+  const typing = ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT' || ev.target.isContentEditable;
+  if (mod && ev.shiftKey && k === 'f') { ev.preventDefault(); openGlobalSearch(); }
+  else if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
   else if (ev.key === 'Escape' && !findEl.hidden) closeFind();
   else if (mod && k === 'n') { ev.preventDefault(); newNote(); }
   else if (mod && k === 'e') { ev.preventDefault(); toggleMode(); }
   else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); document.body.classList.remove('noside'); filterEl.focus(); filterEl.select(); }
   else if (mod && ev.key === '\\') { ev.preventDefault(); document.body.classList.toggle('noside'); }
   else if (mod && k === 's') { ev.preventDefault(); flush(); }
+  else if (mod && k === 'z' && !ev.shiftKey && !typing && !ev.target.isContentEditable && !ev.target.closest?.('.cm-editor')) { ev.preventDefault(); undoTrash(); }
   else if (mod && k === 'w') { ev.preventDefault(); if (focusSecond) closeSecondTab(secondActive); else closeTab(active); }
   else if (mod && (k === '+' || k === '=')) { ev.preventDefault(); setZoom(zoom * 1.1); }
   else if (mod && k === '-') { ev.preventDefault(); setZoom(zoom / 1.1); }

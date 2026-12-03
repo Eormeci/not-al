@@ -13,6 +13,11 @@
   </header>
   <input id="filter" placeholder="Ara…  (Ctrl+P)" spellcheck="false">
   <input id="ask" hidden spellcheck="false">
+  <div id="gsearch" hidden>
+    <input id="gq" placeholder="Tüm dosyalarda ara…  (Esc: kapat)" spellcheck="false">
+    <div id="ginfo"></div>
+    <div id="gres"></div>
+  </div>
   <nav id="tree" aria-label="Dosyalar"></nav>
   <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
 </aside>
@@ -54,6 +59,7 @@
     <button data-f="ol"><span aria-hidden="true">1.</span> Numaralı liste</button>
     <button data-f="task"><span aria-hidden="true">☐</span> Görev listesi</button>
     <button data-f="quote"><span aria-hidden="true">❝</span> Alıntı</button>
+    <button data-f="callout"><span aria-hidden="true">ⓘ</span> Not kutusu</button>
     <button data-f="codeblock"><span aria-hidden="true">{}</span> Kod bloğu</button>
     <button data-f="link"><span aria-hidden="true">↗</span> Bağlantı</button>
     <button data-f="table"><span aria-hidden="true">▦</span> Tablo</button>
@@ -85,8 +91,10 @@
       <button data-color="" aria-label="Varsayılan renk" title="Varsayılan renk">×</button>
     </div>
   </div>
+  <button data-act="copypath">Yolu kopyala</button>
   <button data-act="rename">Yeniden adlandır</button>
   <button data-act="trash">Sil</button>
+  <button data-act="undotrash" hidden>Silineni geri al</button>
 </div>
 <script type="module" src="app.js"></script>
 </body>
