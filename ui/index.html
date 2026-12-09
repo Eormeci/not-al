@@ -23,7 +23,7 @@
   <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
 </aside>
 <button id="open-side" title="Notları göster (Ctrl+\)" aria-label="Notları göster"><b>»</b><span>Notlar</span></button>
-<main id="workspace">
+<main id="workspace" data-layout="single">
  <section id="primary-pane" class="work-pane focused" aria-label="Birinci panel">
   <div id="bar">
     <div id="tabs"></div>
@@ -39,14 +39,32 @@
   </div>
   <div id="view" class="view"><p class="empty">Soldan bir dosya seç ya da pencereye bir dosya sürükle.</p></div>
  </section>
- <section id="second-pane" class="work-pane" aria-label="İkinci panel" hidden>
+ <section id="pane-1" class="work-pane" aria-label="İkinci panel" hidden>
   <div class="pane-bar">
-    <div id="second-tabs" class="pane-tabs"></div>
-    <button id="second-mode" hidden></button>
-    <button id="close-pane" title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
+    <div class="pane-tabs" data-tabs></div>
+    <button class="pane-mode" data-mode hidden></button>
+    <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
   </div>
-  <div id="second-view" class="view" tabindex="-1"></div>
+  <div class="view" data-view tabindex="-1"></div>
  </section>
+ <section id="pane-2" class="work-pane" aria-label="Üçüncü panel" hidden>
+  <div class="pane-bar">
+    <div class="pane-tabs" data-tabs></div>
+    <button class="pane-mode" data-mode hidden></button>
+    <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
+  </div>
+  <div class="view" data-view tabindex="-1"></div>
+ </section>
+ <section id="pane-3" class="work-pane" aria-label="Dördüncü panel" hidden>
+  <div class="pane-bar">
+    <div class="pane-tabs" data-tabs></div>
+    <button class="pane-mode" data-mode hidden></button>
+    <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
+  </div>
+  <div class="view" data-view tabindex="-1"></div>
+ </section>
+ <div id="split-v" class="split-grip v" title="Sürükleyerek genişliği ayarla (çift tık: eşitle)" hidden></div>
+ <div id="split-h" class="split-grip h" title="Sürükleyerek yüksekliği ayarla (çift tık: eşitle)" hidden></div>
 </main>
 <div id="fmt" hidden role="menu" aria-label="Biçimlendirme menüsü">
   <div class="fmt-row">
@@ -85,7 +103,8 @@
     <div class="fmt-grid">
       <button data-split="side" title="Paneli yan yana böl"><span aria-hidden="true">◫</span>Yan yana böl</button>
       <button data-split="stack" title="Paneli alt alta böl"><span aria-hidden="true">⬒</span>Alt alta böl</button>
-      <button data-split="close" hidden><span aria-hidden="true">✕</span>Bölmeyi kapat</button>
+      <button data-split="quad" title="Dört panel (2×2)"><span aria-hidden="true">⊞</span>2×2 görünüm</button>
+      <button data-split="close" hidden><span aria-hidden="true">✕</span>Tek panel</button>
     </div>
   </div>
 </div>

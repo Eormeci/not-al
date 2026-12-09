@@ -53,7 +53,8 @@ All backend code is in this single file, and every command is async. File-system
   - csv and sheet share `showSheets`, which renders a `table.grid`. `enableColumnResize` adds a drag grip to the first row: the first drag freezes measured widths into a `<colgroup>` with `table-layout: fixed`, double-click returns to auto layout.
   - CSV is parsed into a `csvDoc` (separator, EOL, BOM, trailing newline); untouched rows are written back verbatim and a no-op edit does not save. Both panes share one `csvDoc` when the same CSV is open twice.
   - CSV cells behave like a spreadsheet: click selects, double-click/F2/typing edits, Delete clears the selected range, arrows/Enter/Tab move, Shift extends. Row/column insert-delete lives in the right-click menu (`#sheetmenu`), not in a toolbar, and copy/cut/paste use TSV.
-- **Tabs** (`tabs`, `active`) are persisted in localStorage and restored on startup. Renaming or trashing a file in the tree must update or close the matching tabs.
+- **Panes:** four `.work-pane` elements (0 = primary). `#workspace[data-layout]` is `single | side | stack | quad`; the splitter ratios live in localStorage (`splitSide`, `splitStack`, `quadX`, `quadY`). Each pane has its own `tabs`/`active` and they are persisted together as `paneTabs`; `showPaneTab(pane, tab)` opens any file kind in any pane. The layout menu is the Düzen section of the `#fmt` popup (right-click a tab bar).
+- **Tabs** (`paneTabs`) are persisted in localStorage and restored on startup (old `tabs` key is migrated). Renaming or trashing a file in the tree must update or close the matching tabs in every pane.
 - **Editing:**
   - md and txt files always open straight into the CodeMirror editor, and saves happen automatically.
   - Ctrl+E toggles a read-only rendered preview, which uses `render_md`. Its HTML goes through `safeHtml` (tag/attribute allowlist, ids prefixed `u-`): raw HTML in a note must never run in the app page, which has the Tauri API.

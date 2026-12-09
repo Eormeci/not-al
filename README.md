@@ -22,6 +22,7 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 - **Okuma görünümü:** `Ctrl+E` ile salt okunur önizleme.
 - **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML ve resimler. CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
 - **Sekmeler**, dosya ağacı, sürükle-bırak ile ekler (`ekler/` klasörüne kaydedilir).
+- **Bölünmüş görünüm:** paneli yan yana, alt alta ya da 2×2 (dört panel) olarak aç; her panelin kendi sekmeleri vardır. Aradaki çizgiyi sürükleyerek boyutları ayarla, çift tıklayarak eşitle. Sekme çubuğuna sağ tık → **Düzen**.
 - **Arama:** `Ctrl+P` ile dosya, `Ctrl+F` ile not içinde arama (PDF dahil).
 - **Yakınlaştırma:** `Ctrl+tekerlek`.
 - **Çöp kutusu:** silinen dosyalar kasa içindeki `.cop/` klasörüne taşınır.

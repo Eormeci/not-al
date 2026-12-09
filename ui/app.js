@@ -8,13 +8,25 @@ const invoke = T.core.invoke;
 const fileSrc = p => T.core.convertFileSrc(p);
 
 const $ = s => document.querySelector(s);
-const treeEl = $('#tree'), view = $('#view'), tabsEl = $('#tabs'), statusEl = $('#status');
-const workspace = $('#workspace'), primaryPane = $('#primary-pane'), secondPane = $('#second-pane');
-const secondView = $('#second-view'), secondTabsEl = $('#second-tabs'), secondMode = $('#second-mode');
-let second = null, secondTabs = [], secondActive = -1, focusSecond = false;
-const focusedNote = () => focusSecond ? second : current;
-const focusedView = () => focusSecond ? secondView : view;
-const modeBtn = $('#mode'), filterEl = $('#filter'), askEl = $('#ask'), menuEl = $('#menu');
+const treeEl = $('#tree'), statusEl = $('#status'), filterEl = $('#filter'), askEl = $('#ask'), menuEl = $('#menu');
+const workspace = $('#workspace');
+// dört panel: 0 = sol üst (ana), 1 = sağ üst, 2 = sol alt, 3 = sağ alt
+const paneEls = [$('#primary-pane'), $('#pane-1'), $('#pane-2'), $('#pane-3')];
+const panes = paneEls.map((el, i) => ({
+  i, el,
+  tabsEl: el.querySelector(i === 0 ? '#tabs' : '[data-tabs]'),
+  viewEl: el.querySelector('.view'),
+  modeBtn: el.querySelector(i === 0 ? '#mode' : '[data-mode]'),
+  closeBtn: el.querySelector('[data-close]'),
+  tabs: [], active: -1, note: null, token: 0,
+}));
+const view = panes[0].viewEl, tabsEl = panes[0].tabsEl;
+let focusIdx = 0;
+const focusedPane = () => panes[focusIdx] || panes[0];
+const focusedNote = () => focusedPane().note;
+const focusedView = () => focusedPane().viewEl;
+const paneNotes = () => panes.map(p => p.note).filter(Boolean);
+const paneOf = note => panes.find(p => p.note === note) || null;
 
 const KIND = {
   md: 'md', markdown: 'md', txt: 'txt', pdf: 'pdf', docx: 'docx', csv: 'csv',
@@ -54,10 +66,8 @@ const say = (msg, ms = 2500) => {
 // ---------- durum ----------
 let root = store.get('root');
 let tree = [];
-let current = null;   // { path, kind, text?, editing? }
 let selected = null;  // ağaçta seçili yol (dosya ya da klasör)
 let entryClip = null; // Ctrl+C ile kopyalanan dosya/klasör
-let openToken = 0;
 const folderColors = new Map(JSON.parse(store.get('folderColors') || '[]'));
 const saveFolderColors = () => store.set('folderColors', JSON.stringify([...folderColors]));
 const openDirs = new Set(JSON.parse(store.get('openDirs') || '[]'));
@@ -136,8 +146,7 @@ const vaultChanges = T.event.listen('vault-changed', () => {
 addEventListener('focus', () => {
   if (root) loadTree().catch(() => {});
   (async () => {
-    await syncFromDisk(current);
-    await syncFromDisk(second);
+    for (const note of paneNotes()) await syncFromDisk(note);
   })().catch(() => {});
 });
 
@@ -397,7 +406,7 @@ function askName(placeholder, initial = '') {
 }
 
 function targetDir() {
-  if (selected && flat().indexOf(selected) < 0 && selected !== current?.path) return selected; // klasör seçili
+  if (selected && flat().indexOf(selected) < 0 && !paneNotes().some(n => n.path === selected)) return selected; // klasör seçili
   if (focusedNote()) return dirname(focusedNote().path);
   return root;
 }
@@ -471,9 +480,9 @@ async function moveEntry(path, dir) {
   movingEntry = true;
   workspace.inert = true;
   try {
-    for (const note of [current, second]) if (note?.saveFailed) scheduleSave(note);
+    for (const note of paneNotes()) if (note?.saveFailed) scheduleSave(note);
     await flush();
-    if ([current, second].some(note => note?.saveFailed)) return;
+    if (paneNotes().some(note => note?.saveFailed)) return;
     const destination = await invoke('move_entry', { root, path, dir });
     if (destination === path) return;
     openDirs.add(dir);
@@ -490,11 +499,9 @@ async function moveEntry(path, dir) {
 
 async function updateEntryPath(old, destination) {
   const moved = path => path === old ? destination : path.startsWith(old + '/') ? destination + path.slice(old.length) : path;
-  const affected = current && moved(current.path) !== current.path;
-  if (affected) snapshot();
-  const secondAffected = second && moved(second.path) !== second.path;
-  if (secondAffected) snapshotSecond();
-  for (const tab of [...tabs, ...secondTabs]) {
+  const affected = panes.filter(p => p.note && moved(p.note.path) !== p.note.path);
+  for (const p of affected) snapshotPane(p);
+  for (const p of panes) for (const tab of p.tabs) {
     const path = moved(tab.path);
     if (path === tab.path) continue;
     tab.path = path;
@@ -532,11 +539,9 @@ async function updateEntryPath(old, destination) {
   saveFolderColors();
   store.set('openDirs', JSON.stringify([...openDirs]));
   selected = destination;
-  saveTabs();
-  renderTabs();
-  if (affected) await showFile(tabs[active]);
-  if (secondAffected) await showSecondFile(secondTabs[secondActive]);
-  renderSecondTabs();
+  savePaneTabs();
+  for (const p of panes) renderPaneTabs(p);
+  for (const p of affected) await showPaneTab(p, p.tabs[p.active]);
   if (root) await loadTree();
 }
 
@@ -568,7 +573,6 @@ async function trashSelected(sel = selected) {
   const ok = await confirmBox(`<b>${esc(base(sel))}</b> çöp kutusuna taşınsın mı?`, 'Sil');
   if (!ok) return;
   const gone = t => t.path === sel || t.path.startsWith(sel + '/');
-  const act = tabs[active];
   await flush();
   let bin;
   try { bin = await invoke('trash', { root, path: sel }); }
@@ -585,20 +589,16 @@ async function trashSelected(sel = selected) {
   }
   saveSheetFills();
   for (const path of [...failedSaves.keys()]) if (gone({ path })) failedSaves.delete(path);
-  tabs = tabs.filter(t => !gone(t));
-  const otherTab = secondTabs[secondActive];
-  secondTabs = secondTabs.filter(t => !gone(t));
-  if (otherTab && gone(otherTab)) {
-    secondActive = secondTabs.length ? 0 : -1;
-    await showSecondFile(secondTabs[secondActive]);
-  } else secondActive = secondTabs.indexOf(otherTab);
-  renderSecondTabs();
+  for (const p of panes) {
+    const was = p.tabs[p.active];
+    p.tabs = p.tabs.filter(t => !gone(t));
+    p.active = was && !gone(was) ? p.tabs.indexOf(was) : (p.tabs.length ? 0 : -1);
+    renderPaneTabs(p);
+    if (p.note && gone(p.note)) await showPaneTab(p, p.tabs[p.active] || null);
+  }
+  savePaneTabs();
   if (selected && gone({ path: selected })) selected = null;
   await loadTree().catch(() => {});
-  if (act && gone(act)) {
-    disposeView(); current = null; active = -1;
-    tabs.length ? activate(0) : (showEmpty(), saveTabs(), renderTabs());
-  } else { active = tabs.indexOf(act); saveTabs(); renderTabs(); }
   say('Silindi — geri almak için Ctrl+Z', 6000);
 }
 
@@ -635,16 +635,21 @@ $('#vault').onclick = async () => {
 
 async function setRoot(dir) {
   await flush();
-  disposeView();
-  closeSecondPane();
+  for (const p of panes) {
+    disposePane(p);
+    p.tabs = [];
+    p.active = -1;
+    renderPaneTabs(p);
+  }
   root = dir;
   store.set('root', dir);
   $('#vault').textContent = base(dir);
   $('#vault').title = dir;
-  current = null; selected = null;
-  tabs = []; active = -1;
-  renderTabs();
-  showEmpty();
+  selected = null;
+  focusIdx = 0;
+  setLayout('single');
+  savePaneTabs();
+  for (const p of panes) await showPaneTab(p, null);
   treeSig = '';
   try {
     await vaultChanges;
@@ -653,21 +658,13 @@ async function setRoot(dir) {
   await loadTree();
 }
 
-function showEmpty() {
-  view.style.zoom = '';
-  fmtEl.hidden = true;
-  modeBtn.hidden = true;
-  view.className = 'view';
-  view.innerHTML = '<p class="empty">Soldan bir dosya seç ya da pencereye bir dosya sürükle.</p>';
-}
-
 // ---------- kaydetme ----------
 let pendingWrite = Promise.resolve();
 const pendingNotes = new Map();
 const queuedSaves = new Map();
 const failedSaves = new Map();   // yol → kaydedilemeyen metin (yeniden açınca o gösterilir)
 
-function scheduleSave(note = current) {
+function scheduleSave(note = focusedNote()) {
   statusEl.textContent = '•';
   clearTimeout(pendingNotes.get(note));
   pendingNotes.set(note, setTimeout(() => flushNote(note), 500));
@@ -702,132 +699,291 @@ function flushNote(note) {
   return pendingWrite;
 }
 
-let tabs = [];   // [{ path, scroll, editorState, text, preview }]
-let active = -1;
-
-function saveTabs() { store.set('tabs', JSON.stringify({ paths: tabs.map(t => t.path), active })); }
-
-let renderedPaths = [];
-function renderTabs() {
-  const paths = tabs.map(t => t.path);
-  if (paths.length !== renderedPaths.length || paths.some((path, i) => path !== renderedPaths[i])) {
-    renderedPaths = paths;
-    tabsEl.replaceChildren(...tabs.map((t, i) => {
-      const d = document.createElement('div');
-      d.className = 'tab';
-      d.title = t.path;
-      d.dataset.i = i;
-      const n = document.createElement('span');
-      n.textContent = base(t.path).replace(/\.(md|markdown)$/i, '');
-      const x = document.createElement('b');
-      x.className = 'x';
-      x.textContent = '✕';
-      d.append(n, x);
-      return d;
-    }));
-  }
-  tabsEl.querySelector('.tab.on')?.classList.remove('on');
-  tabsEl.children[active]?.classList.add('on');
-  tabsEl.children[active]?.scrollIntoView({ inline: 'nearest' });
+function savePaneTabs() {
+  store.set('paneTabs', JSON.stringify(panes.map(p => ({
+    paths: p.tabs.map(t => t.path),
+    active: p.active,
+  }))));
 }
 
-// şerit kaydırma katmanı yazıyı bulanıklaştırmasın diye overflow:hidden; tekerlekle elle kaydır
-tabsEl.addEventListener('wheel', ev => { tabsEl.scrollLeft += ev.deltaY + ev.deltaX; }, { passive: true });
+function renderPaneTabs(p) {
+  p.tabsEl.replaceChildren(...p.tabs.map((t, i) => {
+    const d = document.createElement('div');
+    d.className = 'tab' + (i === p.active ? ' on' : '');
+    d.title = t.path;
+    d.dataset.index = i;
+    const n = document.createElement('span');
+    n.textContent = base(t.path).replace(/\.(md|markdown)$/i, '');
+    const x = document.createElement('b');
+    x.className = 'x';
+    x.textContent = '✕';
+    d.append(n, x);
+    return d;
+  }));
+  p.tabsEl.children[p.active]?.scrollIntoView({ inline: 'nearest' });
+}
 
-tabsEl.addEventListener('mousedown', ev => {
-  const t = ev.target.closest('.tab');
-  if (!t) return;
-  const i = +t.dataset.i;
-  if (ev.button === 1 || ev.target.classList.contains('x')) { ev.preventDefault(); closeTab(i); }
-  else if (ev.button === 0 && i !== active) activate(i);
-});
+// ---------- yerleşim: tek / yan yana / alt alta / 2×2 ----------
+let layout = 'single';
+const GUTTER = 7;
+const ratios = {
+  side: +store.get('splitSide') || 0.5,
+  stack: +store.get('splitStack') || 0.5,
+  quadX: +store.get('quadX') || 0.5,
+  quadY: +store.get('quadY') || 0.5,
+};
+const clampRatio = v => Math.min(0.85, Math.max(0.15, v));
+const visiblePanes = () => layout === 'quad' ? panes
+  : layout === 'single' ? panes.slice(0, 1) : panes.slice(0, 2);
+const paneShown = p => visiblePanes().includes(p);
+const gripV = $('#split-v'), gripH = $('#split-h');
+
+function applyLayout() {
+  const w = workspace.clientWidth || 1, h = workspace.clientHeight || 1;
+  const px = (ratio, total) => Math.round(Math.min(total - 160, Math.max(160, ratio * total)));
+  const sx = px(ratios.side, w), sy = px(ratios.stack, h);
+  const qx = px(ratios.quadX, w), qy = px(ratios.quadY, h);
+  workspace.dataset.layout = layout;
+  workspace.style.gridTemplateColumns = '';
+  workspace.style.gridTemplateRows = '';
+  let gx = null, gy = null;
+  if (layout === 'side') { workspace.style.gridTemplateColumns = `${sx}px ${GUTTER}px minmax(0, 1fr)`; gx = sx; }
+  else if (layout === 'stack') { workspace.style.gridTemplateRows = `${sy}px ${GUTTER}px minmax(0, 1fr)`; gy = sy; }
+  else if (layout === 'quad') {
+    workspace.style.gridTemplateColumns = `${qx}px ${GUTTER}px minmax(0, 1fr)`;
+    workspace.style.gridTemplateRows = `${qy}px ${GUTTER}px minmax(0, 1fr)`;
+    gx = qx; gy = qy;
+  }
+  for (const p of panes) {
+    p.el.hidden = !paneShown(p);
+    p.el.classList.toggle('focused', p.i === focusIdx);
+    if (p.closeBtn) p.closeBtn.hidden = layout === 'quad';
+  }
+  gripV.hidden = gx == null;
+  if (gx != null) gripV.style.left = gx + 'px';
+  gripH.hidden = gy == null;
+  if (gy != null) gripH.style.top = gy + 'px';
+}
+
+function persistSplit() {
+  store.set('splitSide', ratios.side);
+  store.set('splitStack', ratios.stack);
+  store.set('quadX', ratios.quadX);
+  store.set('quadY', ratios.quadY);
+}
+
+function dragGrip(axis, ev) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  const rect = workspace.getBoundingClientRect();
+  ev.currentTarget.setPointerCapture?.(ev.pointerId);
+  document.body.classList.add('split-drag', axis === 'x' ? 'x' : 'y');
+  const move = e => {
+    if (axis === 'x') {
+      const r = clampRatio((e.clientX - rect.left) / rect.width);
+      if (layout === 'side') ratios.side = r; else ratios.quadX = r;
+    } else {
+      const r = clampRatio((e.clientY - rect.top) / rect.height);
+      if (layout === 'stack') ratios.stack = r; else ratios.quadY = r;
+    }
+    applyLayout();
+  };
+  const up = () => {
+    document.body.classList.remove('split-drag', 'x', 'y');
+    removeEventListener('pointermove', move);
+    removeEventListener('pointerup', up);
+    persistSplit();
+    for (const p of visiblePanes()) p.note?.ed?.refresh();
+  };
+  addEventListener('pointermove', move);
+  addEventListener('pointerup', up);
+}
+
+function setLayout(next) {
+  if (!['single', 'side', 'stack', 'quad'].includes(next)) next = 'single';
+  layout = next;
+  store.set('layout', next);
+  for (const p of panes) {
+    if (paneShown(p)) {
+      if (!p.note && p.tabs.length) showPaneTab(p, p.tabs[p.active]).catch(() => {});
+      else if (!p.note) showPaneEmpty(p);
+    } else if (p.note) {
+      snapshotPane(p);
+      disposePane(p);
+      p.viewEl.replaceChildren();
+    }
+  }
+  if (!paneShown(panes[focusIdx])) focusPane(0, true);
+  applyLayout();
+  updateTreeSelection();
+  refind();
+}
+
+// ---------- sekmeler ----------
+for (const p of panes) {
+  p.tabsEl.addEventListener('wheel', ev => { p.tabsEl.scrollLeft += ev.deltaY + ev.deltaX; }, { passive: true });
+  p.tabsEl.addEventListener('mousedown', ev => {
+    const t = ev.target.closest('.tab');
+    if (!t) return;
+    const i = +t.dataset.index;
+    if (ev.button === 1 || ev.target.classList.contains('x')) { ev.preventDefault(); closePaneTab(p, i); }
+    else if (ev.button === 0 && i !== p.active) activatePaneTab(p, i);
+  });
+  p.el.addEventListener('pointerdown', () => focusPane(p.i), true);
+  p.modeBtn.addEventListener('click', () => toggleMode(p.note, p.viewEl));
+  p.closeBtn?.addEventListener('click', () => setLayout('single'));
+  p.tabsEl.addEventListener('contextmenu', ev => {
+    if (ev.defaultPrevented) return;
+    ev.preventDefault();
+    showFmt(ev.clientX, ev.clientY, true);
+  });
+  p.viewEl.addEventListener('contextmenu', ev => {
+    if (ev.defaultPrevented) return;
+    // okunur içerik (önizleme, docx, pdf, resim): tarayıcının kendi menüsü açılsın
+    if (ev.target.closest?.('.doc, .pdf, .img, iframe') || String(getSelection())) return;
+    ev.preventDefault();
+    showFmt(ev.clientX, ev.clientY, true);
+  });
+}
+gripV.addEventListener('pointerdown', ev => dragGrip('x', ev));
+gripH.addEventListener('pointerdown', ev => dragGrip('y', ev));
+gripV.addEventListener('dblclick', () => { if (layout === 'side') ratios.side = 0.5; else ratios.quadX = 0.5; applyLayout(); persistSplit(); });
+gripH.addEventListener('dblclick', () => { if (layout === 'stack') ratios.stack = 0.5; else ratios.quadY = 0.5; applyLayout(); persistSplit(); });
+new ResizeObserver(() => applyLayout()).observe(workspace);
 
 // açık sekmenin kaydırma / imleç konumunu sakla
-function snapshot() {
-  const t = tabs[active];
-  if (!t || current?.path !== t.path || !current.ready) return;
-  const ta = current.ed;
-  t.scroll = ta ? ta.scrollTop : view.scrollTop;
+function snapshotPane(p) {
+  const t = p.tabs[p.active];
+  if (!t || !p.note || p.note.path !== t.path || !p.note.ready) return;
+  const ta = p.note.ed;
+  t.scroll = ta ? ta.scrollTop : p.viewEl.scrollTop;
   if (ta) t.editorState = ta.state;
-  t.preview = current.kind === 'md' && !current.editing;
+  t.preview = p.note.kind === 'md' && !p.note.editing;
 }
 
-async function activate(i) {
-  snapshot();
-  active = i;
-  saveTabs();
-  renderTabs();
-  await showFile(tabs[i]);
+function disposePane(p) {
+  const note = p.note;
+  if (!note) return;
+  closeSheetMenu();
+  flushNote(note);
+  note.stopPdf?.();
+  note.pdf?.destroy();
+  note.ed?.destroy();
+  p.note = null;
+}
+
+function showPaneEmpty(p) {
+  p.viewEl.className = 'view';
+  p.viewEl.style.zoom = '';
+  p.modeBtn.hidden = true;
+  if (p.i === 0) fmtEl.hidden = true;
+  p.viewEl.innerHTML = p.i === 0
+    ? '<p class="empty">Soldan bir dosya seç ya da pencereye bir dosya sürükle.</p>'
+    : '<p class="empty">Bu panelde dosya yok.<br>Soldan bir dosya seç.</p>';
+}
+
+function focusPane(i, force = false) {
+  if (!panes[i] || !paneShown(panes[i])) i = 0;
+  if (i === focusIdx && !force) return;
+  clearTimeout(refindTimer);
+  ++findSeq;
+  clearHits();
+  focusIdx = i;
+  for (const p of panes) p.el.classList.toggle('focused', p.i === i);
+  selected = focusedNote()?.path ?? null;
+  updateTreeSelection();
+  refind();
+}
+
+async function activatePaneTab(p, i) {
+  if (i === p.active && p.note) { p.note.ed?.focus(); return; }
+  snapshotPane(p);
+  p.active = i;
+  savePaneTabs();
+  renderPaneTabs(p);
+  await showPaneTab(p, p.tabs[i]);
 }
 
 // Dosya zaten açıksa o sekmeye geçer, değilse yeni sekmede açar.
-async function openFile(path) {
-  if (focusSecond) return openSecondFile(path);
-  let i = tabs.findIndex(t => t.path === path);
-  if (i >= 0 && i === active) { updateTreeSelection(); current?.ed?.focus(); return; }
-  if (i < 0) { i = active + 1; tabs.splice(i, 0, { path }); }
-  await activate(i);
+async function openInPane(p, path) {
+  let i = p.tabs.findIndex(t => t.path === path);
+  if (i >= 0 && i === p.active) { updateTreeSelection(); p.note?.ed?.focus(); return; }
+  if (i < 0) { i = p.active + 1; p.tabs.splice(i, 0, { path }); }
+  await activatePaneTab(p, i);
 }
 
-function closeTab(i) {
-  if (i < 0 || i >= tabs.length) return;
-  if (i === active) flush();
-  tabs.splice(i, 1);
-  if (i < active) active--;
-  else if (i === active) {
-    disposeView();
-    current = null;
-    if (!tabs.length) { active = -1; saveTabs(); renderTabs(); showEmpty(); renderTree(); return; }
-    active = -1;
-    return activate(Math.min(i, tabs.length - 1));
+const openFile = path => openInPane(focusedPane(), path);
+
+function closePaneTab(p, i) {
+  if (i < 0 || i >= p.tabs.length) return;
+  const wasActive = i === p.active;
+  if (wasActive) flush();
+  p.tabs.splice(i, 1);
+  if (i < p.active) p.active--;
+  else if (wasActive) {
+    disposePane(p);
+    p.active = p.tabs.length ? Math.min(i, p.tabs.length - 1) : -1;
+    savePaneTabs();
+    renderPaneTabs(p);
+    showPaneTab(p, p.tabs[p.active] || null);
+    return;
   }
-  saveTabs(); renderTabs();
+  savePaneTabs();
+  renderPaneTabs(p);
 }
 
 function cycleTab(d) {
-  if (tabs.length > 1) activate((active + d + tabs.length) % tabs.length);
-}
-
-function disposeView() {
-  ++openToken;
-  ++findSeq;
-  closeSheetMenu();
-  current?.stopPdf?.();
-  current?.pdf?.destroy();
-  current?.ed?.destroy();
+  const p = focusedPane();
+  if (p.tabs.length > 1) activatePaneTab(p, (p.active + d + p.tabs.length) % p.tabs.length);
 }
 
 // ---------- dosya gösterme ----------
-async function showFile(tab) {
-  const path = tab.path;
-  flush();
-  disposeView();
+async function showPaneTab(p, tab) {
+  const token = ++p.token;
+  const isStale = () => p.token !== token;
+  const focused = p.i === focusIdx;
+  if (focused) { ++findSeq; clearHits(); }
+  snapshotPane(p);
+  disposePane(p);
+  p.viewEl.replaceChildren();
+  p.viewEl.className = 'view';
+  p.viewEl.style.zoom = '';
+  p.modeBtn.hidden = true;
+  if (p.i === 0) { fmtEl.hidden = true; statusEl.textContent = ''; }
+  if (!tab) {
+    showPaneEmpty(p);
+    if (focused) { qnEl.textContent = ''; updateTreeSelection(); }
+    return;
+  }
+  const { path } = tab;
   const kind = KIND[ext(path)] || 'txt';
-  current = { path, kind, tab, editing: false };
-  if (!focusSecond) selected = path;
-  modeBtn.hidden = kind !== 'md';
-  fmtEl.hidden = true;
-  statusEl.textContent = '';
-  view.className = 'view ' + kind;
-  zoomStyle(kind);
-  view.replaceChildren();
-  view.scrollTop = 0;
-  updateTreeSelection();
-  if (!focusSecond) hits = [];
-  const token = ++openToken;
+  const note = p.note = { tab, path, kind, editing: false, pane: p };
+  p.viewEl.classList.add(kind);
+  zoomStyle(kind, p.viewEl, path);
   try {
-    await RENDER[kind](path, token);
-    if (stale(token)) return;
-    current.ready = true;
+    if (kind === 'md' || kind === 'txt') {
+      const text = await readNoteText(path, paneNotes().find(n => n !== note && n.path === path) || null);
+      if (isStale()) return;
+      note.text = text;
+      p.modeBtn.hidden = kind !== 'md';
+      p.modeBtn.textContent = 'Önizle';
+      if (tab.preview && kind === 'md') await showPreview(note, p.viewEl);
+      else showEditor(stateFor(tab, text), note, p.viewEl);
+    } else await RENDER[kind](path, token, note, p.viewEl, isStale);
+    if (isStale()) return;
+    note.ready = true;
     // sekmeye geri dönünce eski konum
-    if (tab.scroll) (current.ed || view).scrollTop = tab.scroll;
+    if (tab.scroll) (note.ed || p.viewEl).scrollTop = tab.scroll;
     if (failedSaves.has(path)) say('Bu dosyadaki son değişiklikler kaydedilemedi; düzenleyince yeniden denenir.', 0);
   } catch (e) {
-    if (token === openToken) view.innerHTML = `<p class="empty">Açılamadı: ${esc(e)}</p>`;
+    if (!isStale()) p.viewEl.innerHTML = `<p class="empty">Açılamadı: ${esc(e)}</p>`;
   }
-  if (token === openToken) refind();
+  if (!isStale() && p.i === focusIdx) {
+    selected = path;
+    updateTreeSelection();
+    refind();
+  }
 }
-const stale = t => t !== openToken;
 
 // Notun güncel metni: öbür panelde açıksa oradaki, kaydedilmeyi bekleyen ya da
 // kaydedilemeyen değişiklik varsa o, yoksa diskteki (dışarıdan değişmiş olabilir).
@@ -842,15 +998,6 @@ const stateFor = (tab, text) => {
   return st && (st.doc === text || st.doc.toString() === String(text)) ? st : undefined;
 };
 
-async function openEditor(path, token) {
-  const tab = current.tab;
-  const text = await readNoteText(path, second);
-  if (stale(token)) return;
-  current.text = text;
-  if (tab.preview && current.kind === 'md') await showPreview();
-  else showEditor(stateFor(tab, text));
-}
-
 // Pencereye dönünce: açık dosya dışarıda değiştiyse (senkron, git, başka editör)
 // ve bizde kaydedilmemiş değişiklik yoksa diskten yeniden yükle.
 async function syncFromDisk(note) {
@@ -859,22 +1006,23 @@ async function syncFromDisk(note) {
   if (busy()) return;
   let disk;
   try { disk = await invoke('read_text', { path: note.path }); } catch { return; }
-  if ((note !== current && note !== second) || busy() || note.text == null) return;
+  if (!paneNotes().includes(note) || busy() || note.text == null) return;
   const mine = String(note.text);
   if (disk === mine || (note.kind !== 'csv' && disk.replace(/\r\n?/g, '\n') === mine)) return;
-  // aynı dosya iki panelde açıksa ikisi de diskteki metinle yenilenir
-  const twins = [current, second].filter(n => n?.path === note.path);
+  // aynı dosya birden çok panelde açıksa hepsi diskteki metinle yenilenir
+  const twins = paneNotes().filter(n => n.path === note.path);
   for (const n of twins) { n.text = disk; n.csv = null; }
-  if (twins.includes(current)) { snapshot(); await showFile(current.tab); }
-  if (twins.includes(second)) { snapshotSecond(); await showSecondFile(second.tab); }
+  for (const n of twins) {
+    const p = paneOf(n);
+    if (!p || p.note !== n) continue;
+    snapshotPane(p);
+    await showPaneTab(p, p.tabs[p.active]);
+  }
   say('Dosya dışarıda değişmiş; yeniden yüklendi', 3000);
 }
 
 const RENDER = {
-  md: openEditor,
-  txt: openEditor,
-
-  async html(path, token, c = current, surface = view, isStale = stale) {
+  async html(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     const text = await invoke('read_text', { path });
     if (isStale(token)) return;
     const f = document.createElement('iframe');
@@ -887,13 +1035,13 @@ const RENDER = {
     surface.append(f);
   },
 
-  async img(path, _token, _note = current, surface = view) {
+  async img(path, _token, _note = focusedNote(), surface = focusedView()) {
     const i = document.createElement('img');
     i.src = fileSrc(path);
     surface.append(i);
   },
 
-  async docx(path, token, c = current, surface = view, isStale = stale) {
+  async docx(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     const html = await invoke('read_docx', { path });
     if (isStale(token)) return;
     const d = document.createElement('div');
@@ -902,9 +1050,9 @@ const RENDER = {
     surface.append(d);
   },
 
-  async csv(path, token, c = current, surface = view, isStale = stale) {
+  async csv(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     // Aynı dosya öbür panelde de açıksa aynı veriyi paylaş: iki görünüm, tek kopya.
-    const twin = () => [current, second].find(n => n && n !== c && n.path === path && n.csv);
+    const twin = () => paneNotes().find(n => n !== c && n.path === path && n.csv);
     let csv = twin()?.csv;
     if (!csv) {
       const queued = queuedSaves.get(path)?.text ?? failedSaves.get(path);
@@ -920,8 +1068,8 @@ const RENDER = {
       const next = csvText(csv);
       if (next === csv.text) return;
       csv.text = c.text = next;
-      for (const n of [current, second]) {
-        if (!n || n === c || n.csv !== csv) continue;
+      for (const n of paneNotes()) {
+        if (n === c || n.csv !== csv) continue;
         n.text = next;
         clearTimeout(pendingNotes.get(n));
         pendingNotes.delete(n);
@@ -932,13 +1080,13 @@ const RENDER = {
     c.sheetView = showSheets([{ name: base(path), rows: csv.rows, shown: 5000 }], surface, onEdit, path);
   },
 
-  async sheet(path, token, c = current, surface = view, isStale = stale) {
+  async sheet(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     const sheets = await invoke('read_sheet', { path });
     if (isStale(token)) return;
     c.sheetView = showSheets(sheets, surface, null, path);
   },
 
-  async pdf(path, token, c = current, surface = view, isStale = stale) {
+  async pdf(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     const buf = await invoke('read_bytes', { path });
     if (isStale(token)) return;
     const task = pdfjs.getDocument({ data: new Uint8Array(buf) });
@@ -977,7 +1125,7 @@ async function measurePdf(c, token, surface, isStale) {
   }
 }
 
-function layoutPdf(c = current, surface = view) {
+function layoutPdf(c = focusedNote(), surface = focusedView()) {
   const doc = c.pdf;
   c.stopPdf?.();
   const width = c.pdfWidth = Math.max(1, Math.min(surface.clientWidth - 32, 1000) * zoom);
@@ -1028,7 +1176,8 @@ function layoutPdf(c = current, surface = view) {
 }
 
 const pdfResize = new ResizeObserver(() => {
-  for (const [note, surface] of [[current, view], [second, secondView]]) {
+  for (const p of panes) {
+    const note = p.note, surface = p.viewEl;
     if (!note?.sizes || !surface.clientWidth) continue;
     const width = Math.max(1, Math.min(surface.clientWidth - 32, 1000) * zoom);
     if (width === note.pdfWidth) continue;
@@ -1038,8 +1187,7 @@ const pdfResize = new ResizeObserver(() => {
     if (note === focusedNote()) refind(true);
   }
 });
-pdfResize.observe(view);
-pdfResize.observe(secondView);
+for (const p of panes) pdfResize.observe(p.viewEl);
 
 async function drawPage(doc, wrap, job, width, dpr, active) {
   const page = job.page = await doc.getPage(+wrap.dataset.n);
@@ -1058,175 +1206,9 @@ async function drawPage(doc, wrap, job, width, dpr, active) {
 // ---------- md / txt düzenleyici (CodeMirror, canlı önizleme) ----------
 const edOf = () => focusedNote()?.ed || null;
 
-function focusPane(isSecond) {
-  if (focusSecond === isSecond) return;
-  clearTimeout(refindTimer);
-  ++findSeq;
-  clearHits();
-  focusSecond = isSecond;
-  primaryPane.classList.toggle('focused', !isSecond);
-  secondPane.classList.toggle('focused', isSecond);
-  selected = focusedNote()?.path ?? null;
-  updateTreeSelection();
-  refind();
-}
-
-function snapshotSecond() {
-  if (!second?.ready) return;
-  if (second.ed) second.tab.editorState = second.ed.state;
-  second.tab.preview = second.kind === 'md' && !second.editing;
-  second.tab.scroll = (second.ed || secondView).scrollTop;
-}
-
-function disposeSecond() {
-  if (!second) return;
-  closeSheetMenu();
-  flushNote(second);
-  second.stopPdf?.();
-  second.pdf?.destroy();
-  second.ed?.destroy();
-  second = null;
-}
-
-function closeSecondPane() {
-  if (secondPane.hidden) return;
-  focusPane(false);
-  disposeSecond();
-  secondTabs = [];
-  secondActive = -1;
-  renderSecondTabs();
-  secondView.replaceChildren();
-  workspace.classList.remove('split-side', 'split-stack');
-  secondPane.hidden = true;
-  current?.ed?.focus();
-}
-
-function setEditorSplit(layout) {
-  if (layout === 'close') { closeSecondPane(); return; }
-  workspace.classList.remove('split-side', 'split-stack');
-  workspace.classList.add('split-' + layout);
-  if (!secondPane.hidden) return;
-  secondPane.hidden = false;
-  showSecondFile();
-  focusPane(true);
-  secondView.focus();
-}
-
-function renderSecondTabs() {
-  secondTabsEl.replaceChildren(...secondTabs.map((tab, i) => {
-    const el = document.createElement('div');
-    el.className = 'tab' + (i === secondActive ? ' on' : '');
-    el.dataset.index = i;
-    el.title = tab.path;
-    const label = document.createElement('span');
-    label.textContent = base(tab.path).replace(/\.(md|markdown)$/i, '');
-    const close = document.createElement('button');
-    close.className = 'x';
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Sekmeyi kapat');
-    close.textContent = '×';
-    el.append(label, close);
-    return el;
-  }));
-  secondTabsEl.children[secondActive]?.scrollIntoView({ inline: 'nearest' });
-}
-
-async function openSecondFile(path) {
-  let index = secondTabs.findIndex(tab => tab.path === path);
-  if (index < 0) {
-    index = secondTabs.length;
-    secondTabs.push({ path });
-  }
-  await activateSecond(index);
-}
-
-async function activateSecond(index) {
-  if (index === secondActive) { second?.ed?.focus(); return; }
-  snapshotSecond();
-  secondActive = index;
-  renderSecondTabs();
-  await showSecondFile(secondTabs[index]);
-}
-
-function closeSecondTab(index) {
-  if (index < 0 || index >= secondTabs.length) return;
-  secondTabs.splice(index, 1);
-  if (index === secondActive) {
-    secondActive = Math.min(index, secondTabs.length - 1);
-    showSecondFile(secondTabs[secondActive]);
-  } else if (index < secondActive) secondActive--;
-  renderSecondTabs();
-}
-
-async function showSecondFile(tab) {
-  if (focusSecond) { ++findSeq; clearHits(); }
-  disposeSecond();
-  secondView.replaceChildren();
-  secondView.className = 'view';
-  secondMode.hidden = true;
-  if (!tab) {
-    if (focusSecond) { qnEl.textContent = ''; updateTreeSelection(); }
-    secondView.innerHTML = '<p class="empty">Bu panel için sol listeden bir dosya aç.</p>';
-    return;
-  }
-  const { path } = tab;
-  const kind = KIND[ext(path)] || 'txt';
-  const note = second = { tab, path, kind };
-  const isStale = () => second !== note;
-  secondView.classList.add(kind);
-  zoomStyle(kind, secondView);
-  try {
-    if (kind === 'md' || kind === 'txt') {
-      const text = await readNoteText(path, current);
-      if (isStale()) return;
-      note.text = text;
-      secondMode.hidden = kind !== 'md';
-      if (tab.preview && kind === 'md') await showPreview(note, secondView);
-      else showEditor(stateFor(tab, text), note, secondView);
-    } else await RENDER[kind](path, null, note, secondView, isStale);
-    if (isStale()) return;
-    note.ready = true;
-    if (tab.scroll) (note.ed || secondView).scrollTop = tab.scroll;
-  } catch (error) {
-    if (!isStale()) secondView.innerHTML = `<p class="empty">Açılamadı: ${esc(error)}</p>`;
-  }
-  if (focusSecond && !isStale()) {
-    selected = path;
-    updateTreeSelection();
-    refind();
-  }
-}
-
-primaryPane.addEventListener('pointerdown', () => focusPane(false), true);
-secondPane.addEventListener('pointerdown', () => focusPane(true), true);
-secondTabsEl.addEventListener('click', event => {
-  const tab = event.target.closest('.tab');
-  if (!tab) return;
-  if (event.target.closest('.x')) closeSecondTab(+tab.dataset.index);
-  else activateSecond(+tab.dataset.index);
-});
-$('#close-pane').onclick = closeSecondPane;
-secondTabsEl.addEventListener('wheel', event => { secondTabsEl.scrollLeft += event.deltaY + event.deltaX; }, { passive: true });
-for (const surface of [tabsEl, secondTabsEl]) {
-  surface.addEventListener('contextmenu', event => {
-    if (event.defaultPrevented) return;
-    event.preventDefault();
-    showFmt(event.clientX, event.clientY, true);
-  });
-}
-for (const surface of [view, secondView]) {
-  surface.addEventListener('contextmenu', event => {
-    if (event.defaultPrevented) return;
-    // okunur içerik (önizleme, docx, pdf, resim): tarayıcının kendi menüsü açılsın
-    if (event.target.closest?.('.doc, .pdf, .img, iframe') || String(getSelection())) return;
-    event.preventDefault();
-    showFmt(event.clientX, event.clientY, true);
-  });
-}
-
-function showEditor(state, note = current, surface = view) {
+function showEditor(state, note = focusedNote(), surface = focusedView()) {
   note.editing = true;
-  (note === second ? secondMode : modeBtn).textContent = 'Önizle';
+  note.pane.modeBtn.textContent = 'Önizle';
   note.ed?.destroy();
   const host = document.createElement('div');
   host.className = 'ed';
@@ -1241,7 +1223,8 @@ function mountEditor(note, host, state) {
   const dir = dirname(note.path);
   const f = name => () => { const editor = edOf(); if (editor) FMT[name](editor); };
   host.addEventListener('focusin', () => {
-    if (note === current || note === second) focusPane(note === second);
+    const p = paneOf(note);
+    if (p) focusPane(p.i);
   });
   return createEditor(host, {
     doc: note.text,
@@ -1249,11 +1232,11 @@ function mountEditor(note, host, state) {
     md: note.kind === 'md',
     docKey: note.path,
     onChange: (text, editorView, changes) => {
-      const source = [current, second].find(candidate => candidate?.ed?.view === editorView);
+      const source = paneNotes().find(candidate => candidate?.ed?.view === editorView);
       if (!source || source.syncing) return;
       source.text = text;
-      const other = source === current ? second : current;
-      if (other?.path === source.path) {
+      const other = paneNotes().find(n => n !== source && n.path === source.path);
+      if (other) {
         clearTimeout(pendingNotes.get(other));
         pendingNotes.delete(other);
         other.syncing = true;
@@ -1262,7 +1245,7 @@ function mountEditor(note, host, state) {
           other.text = other.ed?.state.doc ?? text;
         } finally { other.syncing = false; }
       }
-      for (const tab of [...tabs, ...secondTabs]) {
+      for (const p of panes) for (const tab of p.tabs) {
         if (tab.path === source.path && tab !== source.tab && tab !== other?.tab) delete tab.editorState;
       }
       scheduleSave(source);
@@ -1279,9 +1262,9 @@ function mountEditor(note, host, state) {
     onCopy: text => copyText(text, 'Kod kopyalandı'),
     onContextMenu: ev => {
       ev.preventDefault();
-      const owner = [current, second].find(candidate => candidate?.ed?.view.dom.contains(ev.target));
+      const owner = paneNotes().find(candidate => candidate?.ed?.view.dom.contains(ev.target));
       if (owner) {
-        focusPane(owner === second);
+        focusPane(owner.pane.i);
         owner.ed.focus();
         // sağ tık kelimenin üstündeyse ve seçim yoksa kelimeyi seç:
         // menüdeki biçimlendirme doğrudan o kelimeye uygulanır
@@ -1388,15 +1371,15 @@ function calloutify(rootEl) {
   }
 }
 
-async function showPreview(note = current, surface = view) {
+async function showPreview(note = focusedNote(), surface = focusedView()) {
   note.editing = false;
   if (note.ed) note.tab.editorState = note.ed.state;
   note.ed?.destroy();
   note.ed = null;
   fmtEl.hidden = true;
-  (note === second ? secondMode : modeBtn).textContent = 'Düzenle';
+  note.pane.modeBtn.textContent = 'Düzenle';
   const html = await invoke('render_md', { src: wikify(note.text.toString()) });
-  if ((note !== current && note !== second) || note.editing) return;
+  if (!paneOf(note) || note.pane.note !== note || note.editing) return;
   const d = document.createElement('div');
   d.className = 'doc mdprev';
   d.append(safeHtml(html));
@@ -1422,8 +1405,6 @@ async function toggleMode(note = focusedNote(), surface = focusedView()) {
   }
   refind();
 }
-modeBtn.onclick = () => toggleMode(current, view);
-secondMode.onclick = () => toggleMode(second, secondView);
 
 // [[Not]] → [Not](<Not.md>),  ![[resim.png]] → ![](<resim.png>)
 // Kod blokları ve satır içi kod (`...`) olduğu gibi kalır.
@@ -1677,11 +1658,10 @@ Object.assign(FMT, {
 
 function showFmt(x, y, layoutsOnly = false) {
   fmtEl.classList.toggle('layouts-only', layoutsOnly);
-  const split = workspace.classList.contains('split-side') ? 'side' : secondPane.hidden ? null : 'stack';
   for (const button of fmtEl.querySelectorAll('[data-split]')) {
-    const layout = button.dataset.split;
-    button.hidden = layout === 'close' && !split;
-    if (layout !== 'close') button.setAttribute('aria-pressed', String(layout === split));
+    const mode = button.dataset.split;
+    button.hidden = mode === 'close' && layout === 'single';
+    if (mode !== 'close') button.setAttribute('aria-pressed', String(mode === layout));
   }
   fmtEl.hidden = false;
   // ölçü offsetWidth/offsetHeight: açılış animasyonundaki ölçek genişliği bozmasın
@@ -1696,7 +1676,7 @@ fmtEl.addEventListener('click', ev => {
   if (!b) return;
   hideFmt();
   const ta = edOf();
-  if (b.dataset.split) setEditorSplit(b.dataset.split);
+  if (b.dataset.split) setLayout(b.dataset.split);
   else if (ta) FMT[b.dataset.f](ta);
 });
 document.addEventListener('mousedown', ev => { if (!fmtEl.contains(ev.target)) hideFmt(); });
@@ -1803,7 +1783,7 @@ function onPaste(ev) {
       }
     }
     await loadTree();
-    if (c === current || c === second) c.ed?.refresh();
+    if (paneNotes().includes(c)) c.ed?.refresh();
   })().catch(e => say('Resim kaydedilemedi: ' + e, 0));
   return true;
 }
@@ -1895,7 +1875,7 @@ function openSheetMenu(x, y, items) {
 
 // Hücre seçimi Excel gibi çalışır: tek tık seçer, çift tık / F2 / yazı düzenler,
 // Delete seçili hücrelerin içeriğini siler. Satır-sütun işlemleri sağ tık menüsünde.
-function showSheets(sheets, surface = view, onEdit = null, key = '') {
+function showSheets(sheets, surface = focusedView(), onEdit = null, key = '') {
   if (!sheets.length) { surface.innerHTML = '<p class="empty">Boş</p>'; return; }
   const editable = Boolean(onEdit);
   const tabs = document.createElement('div');
@@ -2770,11 +2750,11 @@ let zoom = +store.get('zoom') || 1;
 let zoomFrame = 0;
 let saveZoomTimer;
 function applyZoom() {
-  if (!current) zoomStyle(undefined);
-  for (const [note, surface] of [[current, view], [second, secondView]]) {
+  for (const p of panes) {
+    const note = p.note;
     if (!note) continue;
-    zoomStyle(note.kind, surface);
-    if (note.kind === 'pdf') relayoutPdfSoon(note, surface);
+    zoomStyle(note.kind, p.viewEl, note.path);
+    if (note.kind === 'pdf') relayoutPdfSoon(note, p.viewEl);
     note.ed?.refresh();
   }
 }
@@ -2784,7 +2764,7 @@ function relayoutPdfSoon(note, surface) {
   if (!note.sizes) return;                 // yükleniyor: yerleşince güncel yakınlığı kullanır
   clearTimeout(note.zoomTimer);
   note.zoomTimer = setTimeout(() => {
-    if (note !== current && note !== second) return;
+    if (!paneNotes().includes(note)) return;
     const ratio = surface.scrollTop / Math.max(1, surface.scrollHeight);
     const mine = note === focusedNote();
     if (mine) clearHits();
@@ -2795,8 +2775,8 @@ function relayoutPdfSoon(note, surface) {
 }
 
 // md/txt: yazı boyutu (--z) ile büyür, imleç/tıklama doğru kalır; pdf kendi çizer; diğerleri CSS zoom
-function zoomStyle(kind, surface = view) {
-  surface.classList.toggle('table-wrap', wrappedSheets.has((surface === secondView ? second : current)?.path));
+function zoomStyle(kind, surface = focusedView(), path) {
+  surface.classList.toggle('table-wrap', path ? wrappedSheets.has(path) : false);
   // Metni tam pikselde tut: 16px * 1,1 = 17,6px gibi kesirli boyutları
   // WebKit bulanık çiziyor. 17,6 → 18px.
   const textPx = Math.max(10, Math.round(16 * zoom));
@@ -3008,15 +2988,14 @@ document.addEventListener('keydown', ev => {
   else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); copyEntry(); }
   else if (mod && k === 'v' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); pasteEntry(); }
   else if (mod && k === 'z' && !ev.shiftKey && !typing && !ev.target.isContentEditable && !ev.target.closest?.('.cm-editor') && !ev.target.closest?.('.sheet-body')) { ev.preventDefault(); undoTrash(true); }
-  else if (mod && k === 'w') { ev.preventDefault(); if (focusSecond) closeSecondTab(secondActive); else closeTab(active); }
+  else if (mod && k === 'w') { ev.preventDefault(); closePaneTab(focusedPane(), focusedPane().active); }
   else if (mod && (k === '+' || k === '=')) { ev.preventDefault(); setZoom(zoom * 1.1); }
   else if (mod && k === '-') { ev.preventDefault(); setZoom(zoom / 1.1); }
   else if (mod && k === '0') { ev.preventDefault(); setZoom(1); }
   else if (mod && (ev.key === 'Tab' || ev.key === 'PageDown' || ev.key === 'PageUp')) {
     ev.preventDefault();
     const direction = ev.key === 'PageUp' || (ev.key === 'Tab' && ev.shiftKey) ? -1 : 1;
-    if (focusSecond && secondTabs.length > 1) activateSecond((secondActive + direction + secondTabs.length) % secondTabs.length);
-    else if (!focusSecond) cycleTab(direction);
+    cycleTab(direction);
   }
   else if (!typing && !ev.defaultPrevented && ev.key === 'F2') renameSelected();
   else if (!typing && !ev.defaultPrevented && ev.key === 'Delete') trashSelected();
@@ -3036,7 +3015,10 @@ T.window.getCurrentWindow().onCloseRequested(async ev => {
 
 // ---------- başlangıç ----------
 (async () => {
-  const saved = JSON.parse(store.get('tabs') || '{"paths":[],"active":0}');
+  const savedPanes = JSON.parse(store.get('paneTabs') || 'null');
+  const legacy = JSON.parse(store.get('tabs') || 'null');
+  const saved = savedPanes || (legacy?.paths?.length ? [legacy] : []);
+  const savedLayout = store.get('layout') || 'single';   // setRoot 'single' yazar: önce oku
   if (!root) root = await invoke('default_vault');
   try { await setRoot(root); }
   catch (e) {
@@ -3045,7 +3027,15 @@ T.window.getCurrentWindow().onCloseRequested(async ev => {
     say(`Not klasörü açılamadı (${missing}); varsayılan klasöre dönüldü. ${e}`, 8000);
   }
   const all = new Set(flat());
-  const was = saved.paths[saved.active];
-  tabs = saved.paths.filter(p => all.has(p)).map(path => ({ path }));
-  if (tabs.length) activate(Math.max(0, tabs.findIndex(t => t.path === was)));
+  for (const p of panes) {
+    const s = saved[p.i];
+    if (!s) continue;
+    const paths = (s.paths || []).filter(path => all.has(path));
+    const at = (s.paths || [])[s.active];
+    p.tabs = paths.map(path => ({ path }));
+    p.active = paths.length ? Math.max(0, paths.indexOf(at)) : -1;
+    renderPaneTabs(p);
+  }
+  setLayout(savedLayout);
+  savePaneTabs();
 })();
