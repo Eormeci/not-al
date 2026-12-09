@@ -2294,11 +2294,12 @@ dependencies = [
 
 [[package]]
 name = "not-al"
-version = "0.2.29"
+version = "0.2.46"
 dependencies = [
  "base64 0.22.1",
  "calamine",
  "chrono",
+ "encoding_rs",
  "notify",
  "pulldown-cmark",
  "quick-xml 0.37.5",

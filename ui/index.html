@@ -10,6 +10,7 @@
 <aside id="side">
   <header>
     <span id="vault" title="Klasörü değiştir"></span>
+    <button id="collapse-side" title="Kenar çubuğunu kapat (Ctrl+\)" aria-label="Kenar çubuğunu kapat">«</button>
   </header>
   <input id="filter" placeholder="Ara…  (Ctrl+P)" spellcheck="false">
   <input id="ask" hidden spellcheck="false">
@@ -21,6 +22,7 @@
   <nav id="tree" aria-label="Dosyalar"></nav>
   <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
 </aside>
+<button id="open-side" title="Notları göster (Ctrl+\)" aria-label="Notları göster"><b>»</b><span>Notlar</span></button>
 <main id="workspace">
  <section id="primary-pane" class="work-pane focused" aria-label="Birinci panel">
   <div id="bar">
@@ -46,55 +48,91 @@
   <div id="second-view" class="view" tabindex="-1"></div>
  </section>
 </main>
-<div id="fmt" hidden>
-  <div class="frow">
-    <button data-f="bold" title="Kalın (Ctrl+B)"><b>B</b></button>
-    <button data-f="italic" title="İtalik (Ctrl+I)"><i>I</i></button>
-    <button data-f="strike" title="Üstü çizili (Ctrl+Shift+S)"><s>S</s></button>
-    <button data-f="heading" title="Başlık (Ctrl+H)">H</button>
-    <button data-f="code" title="Satır içi kod (Ctrl+`)"><code>&lt;/&gt;</code></button>
+<div id="fmt" hidden role="menu" aria-label="Biçimlendirme menüsü">
+  <div class="fmt-row">
+    <button data-f="bold" title="Kalın — Ctrl+B" aria-label="Kalın" aria-keyshortcuts="Control+B"><b>B</b></button>
+    <button data-f="italic" title="İtalik — Ctrl+I" aria-label="İtalik" aria-keyshortcuts="Control+I"><i>I</i></button>
+    <button data-f="strike" title="Üstü çizili — Ctrl+Shift+S" aria-label="Üstü çizili" aria-keyshortcuts="Control+Shift+S"><s>S</s></button>
+    <button data-f="highlight" title="Vurgula — Ctrl+Shift+H" aria-label="Vurgula" aria-keyshortcuts="Control+Shift+H"><span class="fmt-hl" aria-hidden="true"></span></button>
+    <button data-f="code" title="Satır içi kod — Ctrl+`" aria-label="Satır içi kod"><code>&lt;/&gt;</code></button>
+    <button data-f="heading" title="Başlık — Ctrl+H" aria-label="Başlık" aria-keyshortcuts="Control+H">H</button>
   </div>
   <div class="fmt-section">
-    <button data-f="ul"><span aria-hidden="true">•</span> Madde listesi</button>
-    <button data-f="ol"><span aria-hidden="true">1.</span> Numaralı liste</button>
-    <button data-f="task"><span aria-hidden="true">☐</span> Görev listesi</button>
-    <button data-f="quote"><span aria-hidden="true">❝</span> Alıntı</button>
-    <button data-f="callout"><span aria-hidden="true">ⓘ</span> Not kutusu</button>
-    <button data-f="codeblock"><span aria-hidden="true">{}</span> Kod bloğu</button>
-    <button data-f="link"><span aria-hidden="true">↗</span> Bağlantı</button>
-    <button data-f="table"><span aria-hidden="true">▦</span> Tablo</button>
-    <button data-f="hr"><span aria-hidden="true">―</span> Ayırıcı</button>
+    <div class="fmt-title">Pano</div>
+    <div class="fmt-grid fmt-grid-4">
+      <button data-f="cut" title="Kes — Ctrl+X">Kes</button>
+      <button data-f="copy" title="Kopyala — Ctrl+C">Kopyala</button>
+      <button data-f="paste" title="Yapıştır — Ctrl+V">Yapıştır</button>
+      <button data-f="all" title="Tümünü seç — Ctrl+A">Tümü</button>
+    </div>
   </div>
   <div class="fmt-section">
-    <button data-f="cut">Kes</button>
-    <button data-f="copy">Kopyala</button>
-    <button data-f="paste">Yapıştır</button>
-    <button data-f="all">Tümünü seç</button>
+    <div class="fmt-title">Ekle</div>
+    <div class="fmt-grid">
+      <button data-f="ul" title="Madde listesi"><span aria-hidden="true">•</span>Madde listesi</button>
+      <button data-f="ol" title="Numaralı liste"><span aria-hidden="true">1.</span>Numaralı liste</button>
+      <button data-f="task" title="Görev listesi"><span aria-hidden="true">☐</span>Görev listesi</button>
+      <button data-f="quote" title="Alıntı"><span aria-hidden="true">❝</span>Alıntı</button>
+      <button data-f="callout" title="Not kutusu"><span aria-hidden="true">ⓘ</span>Not kutusu</button>
+      <button data-f="codeblock" title="Kod bloğu"><span aria-hidden="true">{}</span>Kod bloğu</button>
+      <button data-f="link" title="Bağlantı"><span aria-hidden="true">↗</span>Bağlantı</button>
+      <button data-f="table" title="Tablo"><span aria-hidden="true">▦</span>Tablo</button>
+      <button data-f="hr" title="Ayırıcı çizgi"><span aria-hidden="true">―</span>Ayırıcı</button>
+    </div>
   </div>
   <div class="fmt-section fmt-layout">
-    <button data-split="side"><span aria-hidden="true">◫</span> Yan yana böl</button>
-    <button data-split="stack"><span aria-hidden="true">⬒</span> Alt alta böl</button>
-    <button data-split="close" hidden>Bölmeyi kapat</button>
+    <div class="fmt-title">Düzen</div>
+    <div class="fmt-grid">
+      <button data-split="side" title="Paneli yan yana böl"><span aria-hidden="true">◫</span>Yan yana böl</button>
+      <button data-split="stack" title="Paneli alt alta böl"><span aria-hidden="true">⬒</span>Alt alta böl</button>
+      <button data-split="close" hidden><span aria-hidden="true">✕</span>Bölmeyi kapat</button>
+    </div>
   </div>
 </div>
+<div id="sheetmenu" hidden></div>
 <div id="menu" hidden>
   <button data-act="note">Yeni not</button>
   <button data-act="folder">Yeni klasör</button>
   <div id="folder-colors" hidden>
-    <div>Klasör rengi</div>
+    <div>Not / klasör rengi</div>
     <div class="swatches">
       <button data-color="red" aria-label="Kırmızı" title="Kırmızı"></button>
       <button data-color="orange" aria-label="Turuncu" title="Turuncu"></button>
       <button data-color="green" aria-label="Yeşil" title="Yeşil"></button>
       <button data-color="blue" aria-label="Mavi" title="Mavi"></button>
       <button data-color="purple" aria-label="Mor" title="Mor"></button>
+      <button data-color="pink" aria-label="Pembe" title="Pembe"></button>
+      <button data-color="yellow" aria-label="Sarı" title="Sarı"></button>
+      <button data-color="teal" aria-label="Turkuaz" title="Turkuaz"></button>
+      <button data-color="cyan" aria-label="Camgöbeği" title="Camgöbeği"></button>
+      <button data-color="brown" aria-label="Kahverengi" title="Kahverengi"></button>
+      <button data-color="gray" aria-label="Gri" title="Gri"></button>
+      <button data-color="coral" aria-label="Mercan" title="Mercan"></button>
+      <button data-color="amber" aria-label="Kehribar" title="Kehribar"></button>
+      <button data-color="lime" aria-label="Limon yeşili" title="Limon yeşili"></button>
+      <button data-color="olive" aria-label="Zeytin" title="Zeytin"></button>
+      <button data-color="mint" aria-label="Nane" title="Nane"></button>
+      <button data-color="sky" aria-label="Gök mavisi" title="Gök mavisi"></button>
+      <button data-color="navy" aria-label="Lacivert" title="Lacivert"></button>
+      <button data-color="indigo" aria-label="İndigo" title="İndigo"></button>
+      <button data-color="lavender" aria-label="Lavanta" title="Lavanta"></button>
+      <button data-color="rose" aria-label="Gül kurusu" title="Gül kurusu"></button>
+      <button data-color="wine" aria-label="Bordo" title="Bordo"></button>
+      <button data-color="slate" aria-label="Arduvaz" title="Arduvaz"></button>
+      <button data-color="peach" aria-label="Şeftali" title="Şeftali"></button>
+      <button data-color="powder" aria-label="Pudra" title="Pudra"></button>
+      <button data-color="butter" aria-label="Tereyağı" title="Tereyağı"></button>
+      <button data-color="sage" aria-label="Adaçayı" title="Adaçayı"></button>
+      <button data-color="aqua" aria-label="Su" title="Su"></button>
+      <button data-color="peri" aria-label="Peri mavisi" title="Peri mavisi"></button>
       <button data-color="" aria-label="Varsayılan renk" title="Varsayılan renk">×</button>
     </div>
   </div>
   <button data-act="copypath">Yolu kopyala</button>
+  <button data-act="copyentry">Kopyala</button>
+  <button data-act="pasteentry">Yapıştır</button>
   <button data-act="rename">Yeniden adlandır</button>
   <button data-act="trash">Sil</button>
-  <button data-act="undotrash" hidden>Silineni geri al</button>
 </div>
 <script type="module" src="app.js"></script>
 </body>

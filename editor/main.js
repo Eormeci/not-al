@@ -1,10 +1,21 @@
 // Not Al — canlı önizlemeli Markdown düzenleyici (CodeMirror 6).
 // `npm run editor` ile ui/vendor/editor.js olarak paketlenir.
-import { EditorState, StateField, StateEffect, Prec, Transaction } from '@codemirror/state';
+import { EditorState, StateField, StateEffect, Prec, Transaction, Facet } from '@codemirror/state';
 import { EditorView, ViewPlugin, Decoration, WidgetType, keymap } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
-import { syntaxTree, syntaxHighlighting, HighlightStyle } from '@codemirror/language';
+import { syntaxTree, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage } from '@codemirror/language';
+import { javascript } from '@codemirror/lang-javascript';
+import { python } from '@codemirror/lang-python';
+import { java } from '@codemirror/lang-java';
+import { json } from '@codemirror/lang-json';
+import { html } from '@codemirror/lang-html';
+import { css } from '@codemirror/lang-css';
+import { sql } from '@codemirror/lang-sql';
+import { cpp } from '@codemirror/lang-cpp';
+import { rust } from '@codemirror/lang-rust';
+import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { yaml } from '@codemirror/legacy-modes/mode/yaml';
 import { tags as t } from '@lezer/highlight';
 
 // ---------- satır içi stiller ----------
@@ -19,7 +30,36 @@ const style = HighlightStyle.define([
   { tag: t.heading, fontWeight: '700' },
   { tag: t.quote, color: '#57606a' },
   { tag: t.contentSeparator, color: 'var(--dim)' },
+  // kod bloklarındaki sözdizimi renkleri
+  { tag: [t.keyword, t.moduleKeyword, t.controlKeyword, t.operatorKeyword, t.self, t.modifier], color: '#a626a4' },
+  { tag: [t.string, t.special(t.string), t.regexp, t.character, t.attributeValue], color: '#0a7d33' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: '#6e7781', fontStyle: 'italic' },
+  { tag: [t.number, t.bool, t.null, t.atom, t.integer, t.float], color: '#0550ae' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: '#8250df' },
+  { tag: [t.typeName, t.className, t.namespace, t.tagName], color: '#953800' },
+  { tag: [t.propertyName, t.attributeName, t.definition(t.propertyName)], color: '#0550ae' },
+  { tag: [t.operator, t.punctuation, t.bracket, t.separator], color: '#64707d' },
+  { tag: t.invalid, color: '#cf222e' },
 ]);
+
+// ---------- kod bloklarında dil desteği ----------
+const stream = mode => new LanguageSupport(StreamLanguage.define(mode));
+const codeLanguages = [
+  LanguageDescription.of({ name: 'bash', alias: ['sh', 'zsh', 'shell', 'console'], support: stream(shell) }),
+  LanguageDescription.of({ name: 'python', alias: ['py'], support: python() }),
+  LanguageDescription.of({ name: 'java', support: java() }),
+  LanguageDescription.of({ name: 'javascript', alias: ['js', 'jsx', 'mjs'], support: javascript() }),
+  LanguageDescription.of({ name: 'typescript', alias: ['ts', 'tsx'], support: javascript({ typescript: true, jsx: true }) }),
+  LanguageDescription.of({ name: 'json', alias: ['jsonc'], support: json() }),
+  LanguageDescription.of({ name: 'html', alias: ['htm', 'xml', 'svg'], support: html() }),
+  LanguageDescription.of({ name: 'css', support: css() }),
+  LanguageDescription.of({ name: 'sql', support: sql() }),
+  LanguageDescription.of({ name: 'cpp', alias: ['c', 'cc', 'c++', 'h', 'hpp'], support: cpp() }),
+  LanguageDescription.of({ name: 'rust', alias: ['rs'], support: rust() }),
+  LanguageDescription.of({ name: 'yaml', alias: ['yml'], support: stream(yaml) }),
+];
+const langLabel = info => (info.trim().split(/\s+/)[0] || '')
+  .replace(/^language-/, '').replace(/^\{?\.?/, '').replace(/\}$/, '').toLowerCase();
 
 // ---------- widget'lar ----------
 class ImageWidget extends WidgetType {
@@ -70,6 +110,35 @@ class TextWidget extends WidgetType {
   }
 }
 
+// kapalı kod bloğunun üst şeridi: dil etiketi (solda) + "Kopyala" düğmesi (sağda)
+class CodeLangWidget extends WidgetType {
+  constructor(lang, code, onCopy) { super(); this.lang = lang; this.code = code; this.onCopy = onCopy; }
+  eq(o) { return o.lang === this.lang && o.code === this.code; }
+  toDOM() {
+    const s = document.createElement('span');
+    s.className = 'cm-cb-lang';
+    if (this.lang) {
+      const t = document.createElement('span');
+      t.textContent = this.lang;
+      s.append(t);
+    }
+    if (this.code) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cm-cb-copy';
+      b.textContent = 'Kopyala';
+      b.title = 'Kodu kopyala';
+      b.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onCopy?.(this.code);
+      });
+      s.append(b);
+    }
+    return s;
+  }
+}
+
 const bullet = Decoration.replace({ widget: new TextWidget('•', 'cm-bullet') });
 const hrWidget = Decoration.replace({ widget: new TextWidget('', 'cm-hr') });
 const hidden = Decoration.replace({});
@@ -97,18 +166,38 @@ function livePreview(opts) {
     const selection = state.selection.main;
     const first = view.hasFocus ? doc.lineAt(selection.from).number : 0;
     const last = view.hasFocus ? doc.lineAt(selection.to).number : 0;
-    const on = pos => {
+    // a..b aralığının kapsadığı satırlardan biri seçimle kesişiyorsa öğe "aktif":
+    // kaynağı göster. (Çok satırlı öğelerde yalnızca ilk satıra bakmak yetmez.)
+    const on = (a, b = a) => {
       if (!first) return false;
-      const line = doc.lineAt(pos).number;
-      return line >= first && line <= last;
+      return doc.lineAt(b).number >= first && doc.lineAt(a).number <= last;
     };
     const out = [];
-    const hide = (a, b) => { if (b > a) out.push(hidden.range(a, b)); };
+    // ViewPlugin'den gelen replace dekorasyonu satır sonunu aşamaz (CodeMirror
+    // RangeError fırlatır). Gizleme satır satır bölünür; widget'lı replace ise
+    // satır sonunu aşıyorsa hiç eklenmez.
+    const crosses = (a, b) => b > doc.lineAt(a).to;
+    const hide = (a, b) => {
+      while (a < b) {
+        const end = Math.min(b, doc.lineAt(a).to);
+        if (end > a) out.push(hidden.range(a, end));
+        a = end + 1;
+      }
+    };
+    const replace = (deco, a, b) => {
+      if (b > a && !crosses(a, b)) { out.push(deco.range(a, b)); return true; }
+      return false;
+    };
     const line = (pos, cls) => out.push(Decoration.line({ class: cls }).range(doc.lineAt(pos).from));
     const mark = (a, b, spec) => { if (b > a) out.push(Decoration.mark(spec).range(a, b)); };
     const space = p => (doc.sliceString(p, p + 1) === ' ' ? p + 1 : p);
+    const parentOn = node => {
+      const p = node.node.parent;
+      return p ? on(p.from, p.to) : on(node.from, node.to);
+    };
 
     for (const { from, to } of view.visibleRanges) {
+      const code = [];                       // kod aralıkları: [[wiki]] burada aranmaz
       syntaxTree(state).iterate({
         from, to,
         enter: node => {
@@ -125,22 +214,50 @@ function livePreview(opts) {
               return;
             case 'EmphasisMark':
             case 'StrikethroughMark':
-              if (!on(node.from)) hide(node.from, node.to);
+              if (!parentOn(node)) hide(node.from, node.to);
               return;
             case 'InlineCode':
+              code.push([node.from, node.to]);
               mark(node.from, node.to, { class: 'cm-icode' });
               return;
             case 'CodeMark':
-              if (node.node.parent?.name === 'InlineCode' && !on(node.from)) hide(node.from, node.to);
+              if (node.node.parent?.name === 'InlineCode' && !parentOn(node)) hide(node.from, node.to);
               return;
             case 'FencedCode':
             case 'CodeBlock': {
+              code.push([node.from, node.to]);
               const a = doc.lineAt(node.from).number, b = doc.lineAt(node.to).number;
+              // imleç bloğun içindeyken kaynağı göster, dışındayken çitleri gizle
+              const active = first > 0 && first <= b && last >= a;
+              const marks = n === 'FencedCode' ? node.node.getChildren('CodeMark') : [];
+              const closed = marks.length >= 2 && b > a && !active;
+              const info = closed ? node.node.getChild('CodeInfo') : null;
+              const lang = info ? langLabel(doc.sliceString(info.from, info.to)) : '';
+              // çitler arasındaki ham kod: "Kopyala" düğmesi bunu kopyalar; şeridi de belirler
+              const bodyCode = closed && b > a + 1 ? doc.sliceString(doc.line(a + 1).from, doc.line(b).from - 1) : '';
+              const bar = Boolean(lang) || Boolean(bodyCode);
               for (let l = a; l <= b; l++) {
                 const ln = doc.line(l);
-                out.push(Decoration.line({
-                  class: 'cm-codeblock' + (l === a ? ' cm-cb-first' : '') + (l === b ? ' cm-cb-last' : ''),
-                }).range(ln.from));
+                let cls = 'cm-codeblock' + (l === a ? ' cm-cb-first' : '') + (l === b ? ' cm-cb-last' : '');
+                if (closed && (l === a || l === b)) {
+                  cls += ' cm-cb-fence' + (l === a ? (bar ? ' cm-cb-fence-open' : ' cm-cb-fence-open cm-cb-fence-bare') : ' cm-cb-fence-end');
+                }
+                out.push(Decoration.line({ class: cls }).range(ln.from));
+              }
+              if (closed) {
+                // satır başından değil çit işaretinden (```) gizle: "- ```js" ya da
+                // "> ```py" satırındaki madde/alıntı işareti görünür kalsın
+                const open = marks[0], close = marks[marks.length - 1];
+                const headTo = doc.lineAt(open.from).to, footTo = doc.lineAt(close.from).to;
+                let placed = false;
+                if (bar) {
+                  // şerit tam genişlik yayılsın diye çitten önceki girinti (yalnız boşluk) gizlenir
+                  const openLine = doc.lineAt(open.from);
+                  if (!doc.sliceString(openLine.from, open.from).trim()) hide(openLine.from, open.from);
+                  placed = replace(Decoration.replace({ widget: new CodeLangWidget(lang, bodyCode, opts.onCopy) }), open.from, headTo);
+                }
+                if (!placed) hide(open.from, headTo);
+                hide(close.from, footTo);
               }
               return false;
             }
@@ -162,7 +279,7 @@ function livePreview(opts) {
                 // "[!note] " gizle; başlık yoksa türün adını göster
                 const ta = head.from + cm[1].length, tb = ta + cm[0].length - cm[1].length - cm[4].length;
                 if (cm[4].trim()) hide(ta, tb);
-                else out.push(Decoration.replace({ widget: new TextWidget(label, 'cm-co-label') }).range(ta, tb));
+                else replace(Decoration.replace({ widget: new TextWidget(label, 'cm-co-label') }), ta, tb);
               }
               return;
             }
@@ -174,13 +291,13 @@ function livePreview(opts) {
               const next = node.node.nextSibling;
               const parent = node.node.parent?.parent?.name;
               if (next?.name === 'Task') hide(node.from, space(node.to));
-              else if (parent === 'BulletList') out.push(bullet.range(node.from, node.to));
+              else if (parent === 'BulletList') replace(bullet, node.from, node.to);
               return;
             }
             case 'TaskMarker':
               if (!on(node.from)) {
                 const done = /x/i.test(doc.sliceString(node.from, node.to));
-                out.push(Decoration.replace({ widget: new CheckWidget(done) }).range(node.from, space(node.to)));
+                replace(Decoration.replace({ widget: new CheckWidget(done) }), node.from, space(node.to));
                 if (done) {
                   const ln = doc.lineAt(node.to);
                   mark(space(node.to), ln.to, { class: 'cm-done' });
@@ -188,10 +305,11 @@ function livePreview(opts) {
               }
               return;
             case 'HorizontalRule':
-              if (!on(node.from)) out.push(hrWidget.range(node.from, node.to));
+              if (!on(node.from)) replace(hrWidget, node.from, node.to);
               return;
             case 'Image': {
-              if (on(node.from)) return false;
+              // satırlara bölünmüş resim widget'a çevrilmez, kaynak görünür kalır
+              if (on(node.from, node.to) || crosses(node.from, node.to)) return false;
               const urlNode = node.node.getChild('URL');
               if (!urlNode) return false;
               const url = doc.sliceString(urlNode.from, urlNode.to).replace(/^<|>$/g, '');
@@ -199,18 +317,20 @@ function livePreview(opts) {
               if (src) {
                 const txt = doc.sliceString(node.from, node.to);
                 const alt = /^!\[([^\]]*)\]/.exec(txt)?.[1] || '';
-                out.push(Decoration.replace({ widget: new ImageWidget(src, alt) }).range(node.from, node.to));
+                replace(Decoration.replace({ widget: new ImageWidget(src, alt) }), node.from, node.to);
               }
               return false;
             }
             case 'Link': {
-              const marks = node.node.getChildren('LinkMark');
+              // yalnızca hedefi olan satır içi bağlantı: "[TODO] düzelt", "a[0]" ya da
+              // referans biçimli "[x][y]" düz metin kalır (önizlemeyle aynı)
               const urlNode = node.node.getChild('URL');
-              if (marks.length < 2) return;
+              const marks = node.node.getChildren('LinkMark');
+              if (!urlNode || marks.length < 2) return;
               const textFrom = marks[0].to, textTo = marks[1].from;
-              const href = urlNode ? doc.sliceString(urlNode.from, urlNode.to).replace(/^<|>$/g, '') : '';
+              const href = doc.sliceString(urlNode.from, urlNode.to).replace(/^<|>$/g, '');
               mark(textFrom, textTo, { class: 'cm-link', attributes: { 'data-href': href } });
-              if (!on(node.from)) { hide(node.from, textFrom); hide(textTo, node.to); }
+              if (!on(node.from, node.to)) { hide(node.from, textFrom); hide(textTo, node.to); }
               return false;
             }
             case 'URL':
@@ -223,20 +343,30 @@ function livePreview(opts) {
         },
       });
 
-      // [[wiki bağlantıları]] (markdown sözdiziminde yok, elle bulunur)
+      // [[wiki bağlantıları]] (markdown sözdiziminde yok, elle bulunur); kod içinde aranmaz
       const text = doc.sliceString(from, to);
       for (const mm of text.matchAll(/(!?)\[\[([^\]\n]+)\]\]/g)) {
         const a = from + mm.index, b = a + mm[0].length;
+        if (code.some(([ca, cb]) => a < cb && b > ca)) continue;
         const inner = mm[2];
         const bar = inner.indexOf('|');
         const target = (bar >= 0 ? inner.slice(0, bar) : inner).trim();
         if (mm[1]) {                         // ![[resim.png]]
           const src = !on(a) && opts.resolveImage?.(target);
-          if (src) out.push(Decoration.replace({ widget: new ImageWidget(src, target) }).range(a, b));
+          if (src) replace(Decoration.replace({ widget: new ImageWidget(src, target) }), a, b);
           continue;
         }
         const labelFrom = a + 2 + (bar >= 0 ? bar + 1 : 0);
         mark(labelFrom, b - 2, { class: 'cm-link', attributes: { 'data-wiki': target } });
+        if (!on(a)) { hide(a, labelFrom); hide(b - 2, b); }
+      }
+
+      // ==vurgu== (markdown sözdiziminde yok, elle bulunur); kod içinde aranmaz
+      for (const mm of text.matchAll(/==(?=\S)([^\n]*?\S)==/g)) {
+        const a = from + mm.index, b = a + mm[0].length;
+        if (code.some(([ca, cb]) => a < cb && b > ca)) continue;
+        const labelFrom = a + 2;
+        mark(labelFrom, b - 2, { class: 'cm-hl' });
         if (!on(a)) { hide(a, labelFrom); hide(b - 2, b); }
       }
     }
@@ -253,6 +383,7 @@ function livePreview(opts) {
         u.state.doc.lineAt(before.to).number !== u.state.doc.lineAt(after.to).number
       );
       if (u.docChanged || u.viewportChanged || activeLinesChanged || u.focusChanged ||
+          syntaxTree(u.startState) !== syntaxTree(u.state) ||     // arka plan ayrıştırması ilerledi
           u.transactions.some(tr => tr.effects.some(e => e.is(refresh)))) {
         this.decorations = build(u.view);
       }
@@ -263,9 +394,20 @@ function livePreview(opts) {
       mousedown(e, view) {
         const el = e.target.closest?.('[data-href],[data-wiki]');
         if (!el || e.button !== 0) return false;
-        // gizli işaretli (aktif olmayan) satırda tek tık açar; aktif satırda Ctrl+tık
-        const lineActive = view.hasFocus && view.state.selection.ranges.some(r =>
-          view.state.doc.lineAt(r.head).number === view.state.doc.lineAt(view.posAtDOM(el)).number);
+        // hedefsiz bağlantı tıklamayı yutmasın: imleç normal yerleşsin
+        if (!el.dataset.href && !el.dataset.wiki?.trim()) return false;
+        // gizli işaretli (aktif olmayan) satırda tek tık açar; aktif satırda Ctrl+tık.
+        // "Aktif" build()'deki on() ile aynı: satır ana seçimin satır aralığında.
+        // Çok satırlı bağlantıda bağlantının kapsadığı tüm satırlara bakılır.
+        const { doc, selection } = view.state;
+        const pos = view.posAtDOM(el);
+        let a = pos, b = pos;
+        for (let n = syntaxTree(view.state).resolveInner(pos, 1); n; n = n.parent) {
+          if (n.name === 'Link') { a = n.from; b = n.to; break; }
+        }
+        const lineActive = view.hasFocus &&
+          doc.lineAt(b).number >= doc.lineAt(selection.main.from).number &&
+          doc.lineAt(a).number <= doc.lineAt(selection.main.to).number;
         if (lineActive && !(e.ctrlKey || e.metaKey)) return false;
         e.preventDefault();
         opts.openLink?.(el.dataset.href ?? null, el.dataset.wiki ?? null);
@@ -289,8 +431,12 @@ const hitField = StateField.define({
 });
 
 // Tables stay as Markdown source on disk. The block widget only changes the view.
+// Sütun genişlikleri csv görünümüyle aynı desende, oturum boyunca hatırlanır.
+const tableColWidths = new Map();
+const docKeyFacet = Facet.define();
+
 class TableWidget extends WidgetType {
-  constructor(rows) { super(); this.rows = rows; }
+  constructor(rows, key) { super(); this.rows = rows; this.key = key; }
   eq(other) { return this.rows === other.rows; }
   toDOM(view) {
     const wrapper = document.createElement('div');
@@ -306,6 +452,67 @@ class TableWidget extends WidgetType {
     const table = document.createElement('table');
     const heading = table.createTHead().insertRow();
     const body = table.createTBody();
+    const cols = this.rows[0].length;
+
+    // sütun genişlikleri: ilk sürükleyişte ölçülenler sabitlenir, çift tık otomatiğe döndürür
+    const group = document.createElement('colgroup');
+    while (group.children.length < cols) group.append(document.createElement('col'));
+    table.prepend(group);
+    const remember = () => tableColWidths.set(this.key, [...group.children].map(col => parseFloat(col.style.width) || 0));
+    const apply = widths => {
+      let total = 0;
+      widths.forEach((w, k) => { group.children[k].style.width = w + 'px'; total += w; });
+      table.style.tableLayout = 'fixed';
+      table.style.width = total + 'px';
+      table.classList.add('fixed-cols');
+    };
+    const freeze = () => {
+      if (!table.classList.contains('fixed-cols')) apply([...table.rows[0].cells].map(td => td.getBoundingClientRect().width));
+    };
+    const saved = tableColWidths.get(this.key);
+    if (saved && saved.length === cols) apply(saved);
+    const addGrip = (td, k) => {
+      const grip = document.createElement('span');
+      grip.className = 'col-grip';
+      grip.contentEditable = 'false';
+      grip.title = 'Sürükle: sütun genişliği · Çift tıkla: otomatik';
+      grip.addEventListener('pointerdown', ev => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        freeze();
+        const col = group.children[k];
+        const startX = ev.clientX;
+        const startW = parseFloat(col.style.width) || td.getBoundingClientRect().width;
+        const startTotal = parseFloat(table.style.width) || table.offsetWidth;
+        grip.setPointerCapture(ev.pointerId);
+        const move = e => {
+          const w = Math.round(Math.max(40, startW + (e.clientX - startX)));
+          col.style.width = w + 'px';
+          table.style.width = Math.round(startTotal + w - startW) + 'px';
+          remember();
+        };
+        const end = () => {
+          grip.removeEventListener('pointermove', move);
+          grip.removeEventListener('pointerup', end);
+          grip.removeEventListener('pointercancel', end);
+        };
+        grip.addEventListener('pointermove', move);
+        grip.addEventListener('pointerup', end);
+        grip.addEventListener('pointercancel', end);
+      });
+      grip.addEventListener('dblclick', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        for (const col of group.children) col.style.width = '';
+        table.style.tableLayout = '';
+        table.style.width = '';
+        table.classList.remove('fixed-cols');
+        tableColWidths.delete(this.key);
+      });
+      td.append(grip);
+    };
+
     this.rows.forEach((cells, r) => {
       const row = r === 0 ? heading : body.insertRow();
       cells.forEach((text, k) => {
@@ -315,8 +522,9 @@ class TableWidget extends WidgetType {
         field.className = 'cm-table-cell';
         const mirror = document.createElement('span');
         mirror.setAttribute('aria-hidden', 'true');
-        const input = document.createElement('input');
-        input.type = 'text';
+        const input = document.createElement('textarea');
+        input.rows = 1;
+        input.wrap = 'off';
         input.spellcheck = false;
         input.setAttribute('aria-label', `Satır ${r + 1}, sütun ${k + 1}`);
         input.value = mirror.textContent = text;
@@ -345,10 +553,23 @@ class TableWidget extends WidgetType {
         });
         field.append(mirror, input);
         cell.append(field);
+        if (r === 0) addGrip(cell, k);
         row.append(cell);
       });
     });
     wrapper.append(edit, table);
+    // Sağ tık: satır/sütun ekle-sil menüsü (format çubuğu yerine).
+    // Tablo konumu menü açılışında çözülür; belge değişince menü kapanır (aşağıda).
+    table.addEventListener('contextmenu', ev => {
+      const cellEl = ev.target.closest?.('td, th');
+      if (!cellEl || !table.contains(cellEl)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const pos = view.posAtDOM(wrapper);
+      if (pos < 0) return;
+      showTableMenu(view, { rows: this.rows, key: this.key, first: view.state.doc.lineAt(pos).number },
+        ev.clientX, ev.clientY, cellEl.parentElement.rowIndex, cellEl.cellIndex);
+    });
     return wrapper;
   }
 
@@ -364,6 +585,115 @@ class TableWidget extends WidgetType {
     }));
     return true;
   }
+}
+
+// ---------- tablo menüsü (sağ tık) ----------
+let tableMenuEl = null;
+
+function closeTableMenu() {
+  if (tableMenuEl) tableMenuEl.hidden = true;
+}
+
+const mdEsc = s => s.replace(/[\\|]/g, '\\$&');
+const mdRow = cells => '| ' + cells.map(mdEsc).join(' | ') + ' |';
+
+function showTableMenu(view, tw, x, y, r, k) {
+  closeTableMenu();
+  const rows = tw.rows;
+  const cols = rows[0].length;
+  const n = rows.length;
+  if (!tableMenuEl) {
+    tableMenuEl = document.createElement('div');
+    tableMenuEl.id = 'tablemenu';
+    tableMenuEl.hidden = true;
+    document.body.append(tableMenuEl);
+    document.addEventListener('pointerdown', ev => {
+      if (!tableMenuEl.hidden && !tableMenuEl.contains(ev.target)) closeTableMenu();
+    }, true);
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && !tableMenuEl.hidden) { closeTableMenu(); ev.preventDefault(); }
+    });
+  }
+  if (!view.dom.__tmScroll) {
+    view.dom.__tmScroll = 1;
+    view.dom.addEventListener('scroll', closeTableMenu, true);
+  }
+  const items = [
+    { label: 'Üstüne satır ekle', run: () => tableRowOp(view, tw, r, 'above') },
+    { label: 'Altına satır ekle', run: () => tableRowOp(view, tw, r, 'below') },
+    { label: 'Satırı sil', disabled: r === 0 || n <= 1, run: () => tableRowOp(view, tw, r, 'del') },
+    { sep: true },
+    { label: 'Soluna sütun ekle', run: () => tableColOp(view, tw, k, 'add', -1) },
+    { label: 'Sağına sütun ekle', run: () => tableColOp(view, tw, k, 'add', 1) },
+    { label: 'Sütunu sil', disabled: cols <= 1, run: () => tableColOp(view, tw, k, 'del') },
+  ];
+  tableMenuEl.replaceChildren(...items.map(it => {
+    if (it.sep) {
+      const s = document.createElement('div');
+      s.className = 'sep';
+      return s;
+    }
+    const b = document.createElement('button');
+    b.textContent = it.label;
+    b.disabled = Boolean(it.disabled);
+    b.onclick = () => {
+      closeTableMenu();
+      if (!view.dom.isConnected) return;   // sekme kapanmışsa çalışma
+      it.run();
+    };
+    return b;
+  }));
+  tableMenuEl.hidden = false;
+  tableMenuEl.style.left = Math.max(0, Math.min(x, innerWidth - tableMenuEl.offsetWidth - 4)) + 'px';
+  tableMenuEl.style.top = Math.max(0, Math.min(y, innerHeight - tableMenuEl.offsetHeight - 4)) + 'px';
+}
+
+// Satır işlemleri: tablo satırları markdown kaynak satırlarıdır.
+// rows[0] başlık (first), first+1 ayraç, rows[r] (r>=1) → first+r+1.
+function tableRowOp(view, tw, r, kind) {
+  const doc = view.state.doc;
+  const cols = tw.rows[0].length;
+  const n = tw.rows.length;
+  const first = tw.first;
+  const rowLine = i => first + (i === 0 ? 0 : i + 1);
+  const blank = mdRow(Array(cols).fill(''));
+  let change;
+  if (kind === 'above') {
+    // Başlığın üstüne yapısal olarak eklenemez: ilk gövde satırı olur.
+    const line = doc.line(r === 0 ? first + 1 : rowLine(r));
+    change = r === 0
+      ? { from: line.to, insert: '\n' + blank }
+      : { from: line.from, insert: blank + '\n' };
+  } else if (kind === 'below') {
+    // Yalnız başlık varsa (n===1) ekleme ayraçtan sonraya, yoksa en son satırdan sonraya.
+    const line = doc.line(r === 0 ? (n > 1 ? rowLine(n - 1) : first + 1) : rowLine(r));
+    change = { from: line.to, insert: '\n' + blank };
+  } else {
+    const line = doc.line(rowLine(r));
+    change = { from: line.from, to: Math.min(line.to + 1, doc.length) };
+  }
+  view.dispatch({ changes: [change], scrollIntoView: true });
+}
+
+// Sütun işlemleri: başlık + ayraç + tüm gövde satırları normalleştirilerek yeniden yazılır.
+function tableColOp(view, tw, k, kind, dir) {
+  const doc = view.state.doc;
+  const cols = tw.rows[0].length;
+  const n = tw.rows.length;
+  if (kind === 'del' && cols <= 1) return;
+  const first = tw.first;
+  const changes = [];
+  for (let i = 0; i <= n; i++) {
+    const line = doc.line(first + i);
+    const parts = pipeParts(line.text);
+    if (!parts || parts.length !== cols) return;
+    const cells = parts.map(p => p.text);
+    if (kind === 'add') cells.splice(dir < 0 ? k : k + 1, 0, i === 1 ? '---' : '');
+    else cells.splice(k, 1);
+    changes.push({ from: line.from, to: line.to, insert: mdRow(cells) });
+  }
+  tableColWidths.delete(tw.key);
+  view.dispatch({ changes, scrollIntoView: true });
 }
 
 function pipeParts(text) {
@@ -424,12 +754,14 @@ function readTables(doc) {
 function tableDecorations(state, tables) {
   const { from, to } = state.selection.main;
   const hits = state.field(hitField);
-  return Decoration.set(tables.flatMap(table => {
-    if (from < table.to && to > table.from) return [];
+  const key = state.facet(docKeyFacet) || '';
+  return Decoration.set(tables.flatMap((table, ti) => {
+    // imleç tablonun kenarına değse bile kaynağı göster (ok tuşlarıyla girilebilsin)
+    if (from <= table.to && to >= table.from) return [];
     let hasHit = false;
     hits.between(table.from, table.to, () => { hasHit = true; return false; });
     if (hasHit) return [];
-    return [Decoration.replace({ block: true, widget: new TableWidget(table.rows) }).range(table.from, table.to)];
+    return [Decoration.replace({ block: true, widget: new TableWidget(table.rows, `${key}#${ti}`) }).range(table.from, table.to)];
   }));
 }
 
@@ -479,8 +811,12 @@ export function createEditor(parent, opts) {
     history(),
     EditorView.lineWrapping,
     theme,
+    docKeyFacet.of(opts.docKey || ''),
     hitField,
     tableField,
+    ViewPlugin.fromClass(class {
+      update(u) { if (u.docChanged) closeTableMenu(); }
+    }),
     EditorState.allowMultipleSelections.of(false),
     EditorView.contentAttributes.of({ spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' }),
     Prec.highest(keymap.of(Object.entries(opts.keys || {}).map(([key, run]) => ({ key, run: () => (run(), true) })))),
@@ -492,7 +828,7 @@ export function createEditor(parent, opts) {
     }),
   ];
   if (opts.md) {
-    ext.push(markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts));
+    ext.push(markdown({ base: markdownLanguage, codeLanguages, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts));
   }
   const view = new EditorView({ parent, state: opts.state ?? EditorState.create({ doc: opts.doc, extensions: ext }) });
 

@@ -35,7 +35,8 @@ All backend code is in this single file, and every command is async. File-system
   - `read_sheet` uses calamine and is capped at 5000 rows.
   - `render_md` uses pulldown-cmark and is used only for preview mode.
 - **`read_bytes`** returns a raw `ipc::Response`; it is used for PDFs.
-- **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles.
+- **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles, errors if the root is missing, and follows symlinked folders (the user's vault has some) but enters each real folder only once.
+- **`read_text` / `write_text`** keep a path → format registry: non-UTF-8 files are read as Windows-1254 and written back in it, CRLF files get CRLF back. Writes are atomic (temp file + rename). rename/move/trash/restore move registry entries.
 - **`save_attachment` / `import_file`** write into an `ekler/` folder next to the note.
 - **New commands** must be added to the `invoke_handler` list.
 - **Window and plugin permissions** go in `src-tauri/capabilities/default.json`.
@@ -48,11 +49,15 @@ All backend code is in this single file, and every command is async. File-system
   - It imports the vendored pdf.js and `ui/vendor/editor.js`.
   - It loads `index.html` directly, so nothing is bundled except the editor.
 - **Rendering** is dispatched through a `RENDER[kind]` table. Supported kinds are md, txt, html, img, docx, csv, sheet and pdf.
-  - `showFile(tab)` tears down the previous view: it queues pending saves and disposes of PDF rendering and the editor view. Open text tabs retain their document and CodeMirror state until closed.
+  - `showFile(tab)` tears down the previous view: it queues pending saves and disposes of PDF rendering and the editor view. Open text tabs keep their CodeMirror state (cursor, undo history) until closed; it is reused only while the file's text is unchanged.
+  - csv and sheet share `showSheets`, which renders a `table.grid`. `enableColumnResize` adds a drag grip to the first row: the first drag freezes measured widths into a `<colgroup>` with `table-layout: fixed`, double-click returns to auto layout.
+  - CSV is parsed into a `csvDoc` (separator, EOL, BOM, trailing newline); untouched rows are written back verbatim and a no-op edit does not save. Both panes share one `csvDoc` when the same CSV is open twice.
+  - CSV cells behave like a spreadsheet: click selects, double-click/F2/typing edits, Delete clears the selected range, arrows/Enter/Tab move, Shift extends. Row/column insert-delete lives in the right-click menu (`#sheetmenu`), not in a toolbar, and copy/cut/paste use TSV.
 - **Tabs** (`tabs`, `active`) are persisted in localStorage and restored on startup. Renaming or trashing a file in the tree must update or close the matching tabs.
 - **Editing:**
   - md and txt files always open straight into the CodeMirror editor, and saves happen automatically.
-  - Ctrl+E toggles a read-only rendered preview, which uses `render_md`.
+  - Ctrl+E toggles a read-only rendered preview, which uses `render_md`. Its HTML goes through `safeHtml` (tag/attribute allowlist, ids prefixed `u-`): raw HTML in a note must never run in the app page, which has the Tauri API.
+  - A tab does not cache its text: switching back re-reads the file (or the pending/failed save), and window focus reloads open md/txt/csv that changed on disk. Failed saves stay in `failedSaves` and closing the window asks before discarding them.
   - The formatting actions in the `FMT` object open from the right-click `#fmt` popup, not a toolbar. They operate through a textarea-like adapter API.
 - **Ctrl+F search** works differently per view:
   - editor: `setHits` decorations
@@ -75,4 +80,5 @@ This is the CodeMirror 6 source, bundled to `ui/vendor/editor.js`.
   - It hides syntax marks (headers, emphasis, code, quote and link markers) on every line except the cursor's line.
   - It replaces syntax with widgets: images, task checkboxes, bullets and horizontal rules.
   - It handles `[[wiki]]` links with a regex.
+  - Fenced code blocks use `codeLanguages` (bash, python, java, js/ts, json, html/css, sql, c/cpp, rust, yaml). When the cursor is outside a closed block, the ``` fences are hidden and the language name is shown as a small label.
 - **`createEditor()`** returns a textarea-like adapter. Its API is `value`, `selectionStart/End`, `setSelectionRange`, `replaceRange`, `setHits`, `destroy`, and so on, and `app.js` is written against that API.

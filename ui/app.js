@@ -56,6 +56,7 @@ let root = store.get('root');
 let tree = [];
 let current = null;   // { path, kind, text?, editing? }
 let selected = null;  // ağaçta seçili yol (dosya ya da klasör)
+let entryClip = null; // Ctrl+C ile kopyalanan dosya/klasör
 let openToken = 0;
 const folderColors = new Map(JSON.parse(store.get('folderColors') || '[]'));
 const saveFolderColors = () => store.set('folderColors', JSON.stringify([...folderColors]));
@@ -132,7 +133,13 @@ const vaultChanges = T.event.listen('vault-changed', () => {
   clearTimeout(treeReload);
   treeReload = setTimeout(() => loadTree().catch(() => {}), 250);
 });
-addEventListener('focus', () => { if (root) loadTree().catch(() => {}); });
+addEventListener('focus', () => {
+  if (root) loadTree().catch(() => {});
+  (async () => {
+    await syncFromDisk(current);
+    await syncFromDisk(second);
+  })().catch(() => {});
+});
 
 let treeFrame = 0;
 let treeRows;
@@ -178,7 +185,7 @@ function row(e, depth, isOpen) {
   d.style.paddingLeft = 10 + depth * 14 + 'px';
   d.dataset.path = e.path;
   d.dataset.dir = e.dir ? '1' : '';
-  if (e.dir) d.dataset.color = folderColors.get(e.path) || '';
+  d.dataset.color = folderColors.get(e.path) || '';
   const x = ext(e.name);
   const icon = document.createElement('span');
   icon.className = 'tree-icon';
@@ -316,16 +323,14 @@ $('#side').addEventListener('contextmenu', ev => {
     updateTreeSelection();
   }
   menuTarget = { path, dir: folder ? path : path ? dirname(path) : root };
-  $('#folder-colors').hidden = !folder;
+  $('#folder-colors').hidden = !path;
   for (const swatch of menuEl.querySelectorAll('[data-color]')) {
     swatch.setAttribute('aria-pressed', String(swatch.dataset.color === (folderColors.get(path) || '')));
   }
-  for (const button of menuEl.querySelectorAll('[data-act="rename"], [data-act="trash"]')) {
+  for (const button of menuEl.querySelectorAll('[data-act="rename"], [data-act="trash"], [data-act="copyentry"]')) {
     button.hidden = !path;
   }
-  const undoBtn = menuEl.querySelector('[data-act="undotrash"]');
-  undoBtn.hidden = !trashLog.length;
-  if (trashLog.length) undoBtn.textContent = `Silineni geri al (${base(trashLog.at(-1).from)})`;
+  menuEl.querySelector('[data-act="pasteentry"]').hidden = !entryClip;
   menuEl.hidden = false;
   menuEl.style.left = Math.max(0, Math.min(ev.clientX, innerWidth - menuEl.offsetWidth - 4)) + 'px';
   menuEl.style.top = Math.max(0, Math.min(ev.clientY, innerHeight - menuEl.offsetHeight - 4)) + 'px';
@@ -334,7 +339,7 @@ document.addEventListener('pointerdown', ev => {
   if (!menuEl.contains(ev.target)) menuEl.hidden = true;
 });
 document.addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') menuEl.hidden = true;
+  if (ev.key === 'Escape' && !menuEl.hidden) { menuEl.hidden = true; ev.preventDefault(); }
 });
 menuEl.addEventListener('click', async ev => {
   const button = ev.target.closest('button');
@@ -354,9 +359,10 @@ menuEl.addEventListener('click', async ev => {
     if (act === 'note') await newNote(dir);
     if (act === 'folder') await newDir(dir);
     if (act === 'copypath') await copyText(path || dir, 'Yol kopyalandı');
-    if (act === 'rename') await renameSelected();
-    if (act === 'trash') await trashSelected();
-    if (act === 'undotrash') await undoTrash();
+    if (act === 'copyentry') await copyEntry(path);
+    if (act === 'pasteentry') await pasteEntry();
+    if (act === 'rename') await renameSelected(path);
+    if (act === 'trash') await trashSelected(path);
   } catch (error) { say(String(error), 0); }
 });
 
@@ -383,8 +389,8 @@ function askName(placeholder, initial = '') {
     askEl.setSelectionRange(0, dot > 0 ? dot : initial.length);
     const done = v => { askEl.hidden = true; askEl.onkeydown = askEl.onblur = null; res(v); };
     askEl.onkeydown = ev => {
-      if (ev.key === 'Enter') done(askEl.value.trim() || null);
-      if (ev.key === 'Escape') done(null);
+      if (ev.key === 'Enter') { ev.preventDefault(); done(askEl.value.trim() || null); }
+      if (ev.key === 'Escape') { ev.preventDefault(); done(null); }
     };
     askEl.onblur = () => done(null);
   });
@@ -416,8 +422,7 @@ async function newDir(dir = targetDir()) {
   await loadTree();
 }
 
-async function renameSelected() {
-  const old = selected;
+async function renameSelected(old = selected) {
   if (!old) return;
   const name = await askName('Yeni ad', base(old));
   if (!name || name === base(old)) return;
@@ -425,6 +430,40 @@ async function renameSelected() {
   try {
     await updateEntryPath(old, await invoke('rename', { path: old, name }));
   } catch (e) { say(String(e)); }
+}
+
+// Ctrl+C / Ctrl+V: ağaçta seçili dosya ya da klasörü çoğaltır.
+// Yapıştırma hedefi: seçili klasör (ya da seçili dosyanın klasörü).
+function treeTargetDir() {
+  if (selected) {
+    if (flat().includes(selected)) return dirname(selected);
+    if (allDirs().has(selected)) return selected;
+  }
+  if (focusedNote()) return dirname(focusedNote().path);
+  return root;
+}
+
+async function copyEntry(path = selected) {
+  if (!path) return say('Kopyalamak için listeden bir dosya seç');
+  entryClip = { path };
+  try { await navigator.clipboard.writeText(path); } catch {}
+  say(`${base(path)} kopyalandı — Ctrl+V ile yapıştır`, 4000);
+}
+
+async function pasteEntry() {
+  if (!entryClip) return say('Panoda kopyalanan dosya yok — önce Ctrl+C');
+  let dir = treeTargetDir();
+  // Klasörün kendisi seçiliyse yanına kopyala (kendi içine değil).
+  if (dir === entryClip.path) dir = dirname(entryClip.path);
+  try {
+    const destination = await invoke('copy_entry', { root, path: entryClip.path, dir });
+    openDirs.add(dir);
+    store.set('openDirs', JSON.stringify([...openDirs]));
+    await loadTree();
+    selected = destination;
+    updateTreeSelection();
+    say(`Çoğaltıldı: ${base(destination)}`, 4000);
+  } catch (error) { say(String(error), 0); }
 }
 
 async function moveEntry(path, dir) {
@@ -467,11 +506,28 @@ async function updateEntryPath(old, destination) {
     folderColors.delete(path);
     folderColors.set(next, color);
   }
+  for (const fillKey of [...sheetFills.keys()]) {
+    const hash = fillKey.indexOf('#');
+    const path = hash < 0 ? fillKey : fillKey.slice(0, hash);
+    const suffix = hash < 0 ? '' : fillKey.slice(hash);
+    const next = moved(path) + suffix;
+    if (next === fillKey) continue;
+    const fills = sheetFills.get(fillKey);
+    sheetFills.delete(fillKey);
+    sheetFills.set(next, fills);
+  }
+  saveSheetFills();
   for (const path of [...openDirs]) {
     const next = moved(path);
     if (next === path) continue;
     openDirs.delete(path);
     openDirs.add(next);
+  }
+  for (const [path, text] of [...failedSaves]) {
+    const next = moved(path);
+    if (next === path) continue;
+    failedSaves.delete(path);
+    failedSaves.set(next, text);
   }
   saveFolderColors();
   store.set('openDirs', JSON.stringify([...openDirs]));
@@ -493,7 +549,10 @@ function confirmBox(html, okText = 'Tamam') {
     const done = v => { document.removeEventListener('keydown', key, true); bg.remove(); res(v); };
     const key = e => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
-      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); done(true); }
+      else if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation();
+        done(document.activeElement !== bg.querySelector('.cancel'));
+      } else if (e.key !== 'Tab' && e.key !== ' ') e.stopPropagation();
     };
     bg.addEventListener('mousedown', e => { if (e.target === bg) done(false); });
     bg.querySelector('.cancel').onclick = () => done(false);
@@ -504,20 +563,28 @@ function confirmBox(html, okText = 'Tamam') {
   });
 }
 
-async function trashSelected() {
-  if (!selected) return;
-  const ok = await confirmBox(`<b>${esc(base(selected))}</b> çöp kutusuna taşınsın mı?`, 'Sil');
+async function trashSelected(sel = selected) {
+  if (!sel || document.querySelector('.modal-bg')) return;
+  const ok = await confirmBox(`<b>${esc(base(sel))}</b> çöp kutusuna taşınsın mı?`, 'Sil');
   if (!ok) return;
-  const sel = selected;
   const gone = t => t.path === sel || t.path.startsWith(sel + '/');
   const act = tabs[active];
   await flush();
-  const bin = await invoke('trash', { root, path: sel });
-  trashLog.push({ from: sel, bin, root });
+  let bin;
+  try { bin = await invoke('trash', { root, path: sel }); }
+  catch (e) { say('Silinemedi: ' + e, 0); return; }
+  trashLog.push({ from: sel, bin, root, at: Date.now() });
   if (trashLog.length > 30) trashLog.shift();
   store.set('trashLog', JSON.stringify(trashLog));
   for (const path of folderColors.keys()) if (gone({ path })) folderColors.delete(path);
   saveFolderColors();
+  for (const fillKey of [...sheetFills.keys()]) {
+    const hash = fillKey.indexOf('#');
+    const path = hash < 0 ? fillKey : fillKey.slice(0, hash);
+    if (gone({ path })) sheetFills.delete(fillKey);
+  }
+  saveSheetFills();
+  for (const path of [...failedSaves.keys()]) if (gone({ path })) failedSaves.delete(path);
   tabs = tabs.filter(t => !gone(t));
   const otherTab = secondTabs[secondActive];
   secondTabs = secondTabs.filter(t => !gone(t));
@@ -526,8 +593,8 @@ async function trashSelected() {
     await showSecondFile(secondTabs[secondActive]);
   } else secondActive = secondTabs.indexOf(otherTab);
   renderSecondTabs();
-  selected = null;
-  await loadTree();
+  if (selected && gone({ path: selected })) selected = null;
+  await loadTree().catch(() => {});
   if (act && gone(act)) {
     disposeView(); current = null; active = -1;
     tabs.length ? activate(0) : (showEmpty(), saveTabs(), renderTabs());
@@ -536,25 +603,34 @@ async function trashSelected() {
 }
 
 // Son silineni geri getirir (Ctrl+Z, düzenleyici dışındayken; ya da sağ tık menüsü).
+// Yalnız açık kasada silinenler; Ctrl+Z ayrıca yalnız bu oturumda silinenleri getirir.
 const trashLog = JSON.parse(store.get('trashLog') || '[]');
-async function undoTrash() {
-  const last = trashLog.pop();
-  store.set('trashLog', JSON.stringify(trashLog));
+const sessionStart = Date.now();
+const lastTrashOf = (sessionOnly = false) =>
+  trashLog.findLast(t => t.root === root && (!sessionOnly || t.at >= sessionStart)) || null;
+let undoing = false;
+async function undoTrash(sessionOnly = false) {
+  const last = lastTrashOf(sessionOnly);
   if (!last) return say('Geri alınacak silme yok');
+  if (undoing) return;
+  undoing = true;
   try {
     const path = await invoke('restore', { from: last.bin, to: last.from });
+    trashLog.splice(trashLog.indexOf(last), 1);
+    store.set('trashLog', JSON.stringify(trashLog));
     if (last.root === root) await loadTree();
     selected = path;
     updateTreeSelection();
     say(`Geri getirildi: ${base(path)}`, 4000);
   } catch (error) { say('Geri getirilemedi: ' + error, 0); }
+  finally { undoing = false; }
 }
 
 $('#vault').onclick = async () => {
   const dir = T.dialog?.open
     ? await T.dialog.open({ directory: true })
     : await invoke('plugin:dialog|open', { options: { directory: true } });
-  if (dir) setRoot(dir);
+  if (dir) setRoot(dir).catch(e => say(String(e), 0));
 };
 
 async function setRoot(dir) {
@@ -589,6 +665,7 @@ function showEmpty() {
 let pendingWrite = Promise.resolve();
 const pendingNotes = new Map();
 const queuedSaves = new Map();
+const failedSaves = new Map();   // yol → kaydedilemeyen metin (yeniden açınca o gösterilir)
 
 function scheduleSave(note = current) {
   statusEl.textContent = '•';
@@ -612,9 +689,11 @@ function flushNote(note) {
     try {
       await invoke('write_text', { path, content: text.toString() });
       note.saveFailed = false;
+      failedSaves.delete(path);
       if (note === focusedNote() && note.text === text) say('kaydedildi', 1200);
     } catch (e) {
       note.saveFailed = true;
+      failedSaves.set(path, text);
       say('Kaydedilemedi: ' + e, 0);
     } finally {
       if (queuedSaves.get(path) === save) queuedSaves.delete(path);
@@ -666,11 +745,10 @@ tabsEl.addEventListener('mousedown', ev => {
 // açık sekmenin kaydırma / imleç konumunu sakla
 function snapshot() {
   const t = tabs[active];
-  if (!t || current?.path !== t.path) return;
+  if (!t || current?.path !== t.path || !current.ready) return;
   const ta = current.ed;
   t.scroll = ta ? ta.scrollTop : view.scrollTop;
   if (ta) t.editorState = ta.state;
-  t.text = current.text;
   t.preview = current.kind === 'md' && !current.editing;
 }
 
@@ -713,6 +791,7 @@ function cycleTab(d) {
 function disposeView() {
   ++openToken;
   ++findSeq;
+  closeSheetMenu();
   current?.stopPdf?.();
   current?.pdf?.destroy();
   current?.ed?.destroy();
@@ -739,8 +818,10 @@ async function showFile(tab) {
   try {
     await RENDER[kind](path, token);
     if (stale(token)) return;
+    current.ready = true;
     // sekmeye geri dönünce eski konum
     if (tab.scroll) (current.ed || view).scrollTop = tab.scroll;
+    if (failedSaves.has(path)) say('Bu dosyadaki son değişiklikler kaydedilemedi; düzenleyince yeniden denenir.', 0);
   } catch (e) {
     if (token === openToken) view.innerHTML = `<p class="empty">Açılamadı: ${esc(e)}</p>`;
   }
@@ -748,14 +829,45 @@ async function showFile(tab) {
 }
 const stale = t => t !== openToken;
 
+// Notun güncel metni: öbür panelde açıksa oradaki, kaydedilmeyi bekleyen ya da
+// kaydedilemeyen değişiklik varsa o, yoksa diskteki (dışarıdan değişmiş olabilir).
+const liveText = (path, other) => other?.path === path && other.text != null && other.kind === KIND[ext(path)] ? other.text : null;
+async function readNoteText(path, other) {
+  const text = liveText(path, other) ?? queuedSaves.get(path)?.text ?? failedSaves.get(path) ?? await invoke('read_text', { path });
+  return liveText(path, other) ?? text;
+}
+// Saklanan düzenleyici durumu yalnız metin aynıysa kullanılır (imleç, geri alma geçmişi).
+const stateFor = (tab, text) => {
+  const st = tab.editorState;
+  return st && (st.doc === text || st.doc.toString() === String(text)) ? st : undefined;
+};
+
 async function openEditor(path, token) {
   const tab = current.tab;
-  const text = second?.path === path && second.text != null ? second.text :
-    tab.text ?? queuedSaves.get(path)?.text ?? await invoke('read_text', { path });
+  const text = await readNoteText(path, second);
   if (stale(token)) return;
-  current.text = second?.path === path && second.text != null ? second.text : text;
+  current.text = text;
   if (tab.preview && current.kind === 'md') await showPreview();
-  else showEditor(tab.editorState?.doc === current.text ? tab.editorState : undefined);
+  else showEditor(stateFor(tab, text));
+}
+
+// Pencereye dönünce: açık dosya dışarıda değiştiyse (senkron, git, başka editör)
+// ve bizde kaydedilmemiş değişiklik yoksa diskten yeniden yükle.
+async function syncFromDisk(note) {
+  if (!note?.ready || !['md', 'txt', 'csv'].includes(note.kind)) return;
+  const busy = () => pendingNotes.has(note) || queuedSaves.has(note.path) || failedSaves.has(note.path);
+  if (busy()) return;
+  let disk;
+  try { disk = await invoke('read_text', { path: note.path }); } catch { return; }
+  if ((note !== current && note !== second) || busy() || note.text == null) return;
+  const mine = String(note.text);
+  if (disk === mine || (note.kind !== 'csv' && disk.replace(/\r\n?/g, '\n') === mine)) return;
+  // aynı dosya iki panelde açıksa ikisi de diskteki metinle yenilenir
+  const twins = [current, second].filter(n => n?.path === note.path);
+  for (const n of twins) { n.text = disk; n.csv = null; }
+  if (twins.includes(current)) { snapshot(); await showFile(current.tab); }
+  if (twins.includes(second)) { snapshotSecond(); await showSecondFile(second.tab); }
+  say('Dosya dışarıda değişmiş; yeniden yüklendi', 3000);
 }
 
 const RENDER = {
@@ -769,8 +881,9 @@ const RENDER = {
     // Betik içeren HTML (sunum/slayt desteleri) çalışsın diye allow-scripts.
     // allow-same-origin verilmez: belge opak kökende kalır; uygulamanın
     // DOM'una, Tauri API'lerine ve dosya sistemine erişemez.
-    f.sandbox = /<script[\s>]/i.test(text) ? 'allow-scripts' : 'allow-same-origin';
+    f.sandbox = /<script[\s>/]|\son[a-z]+\s*=/i.test(text) ? 'allow-scripts' : 'allow-same-origin';
     f.srcdoc = text;
+    f.addEventListener('load', () => { if (c === focusedNote() && f.isConnected) refind(); });
     surface.append(f);
   },
 
@@ -790,34 +903,47 @@ const RENDER = {
   },
 
   async csv(path, token, c = current, surface = view, isStale = stale) {
-    const queued = queuedSaves.get(path)?.text;
-    const text = queued != null ? String(queued) : await invoke('read_text', { path });
-    if (isStale(token)) return;
-    const sep = csvSep(text);
-    const eol = text.includes('\r\n') ? '\r\n' : '\n';
-    const tail = /\r?\n$/.test(text) ? eol : '';
-    const rows = parseCsv(text, sep);
-    if (!rows.length) rows.push(['']);
-    const max = 5000;
-    c.text = text;
+    // Aynı dosya öbür panelde de açıksa aynı veriyi paylaş: iki görünüm, tek kopya.
+    const twin = () => [current, second].find(n => n && n !== c && n.path === path && n.csv);
+    let csv = twin()?.csv;
+    if (!csv) {
+      const queued = queuedSaves.get(path)?.text ?? failedSaves.get(path);
+      const text = queued != null ? String(queued) : await invoke('read_text', { path });
+      if (isStale(token)) return;
+      csv = twin()?.csv ?? csvDoc(text);
+    }
+    c.csv = csv;
+    c.text = csv.text;
     // Hücreler düzenlenebilir; tüm satırlar (gösterilmeyenler dahil) geri yazılır.
+    // Değişmeyen satırlar dosyadaki hâliyle kalır; hiçbir şey değişmediyse kaydedilmez.
     const onEdit = () => {
-      c.text = rows.map(r => r.map(v => csvCell(v, sep)).join(sep)).join(eol) + tail;
+      const next = csvText(csv);
+      if (next === csv.text) return;
+      csv.text = c.text = next;
+      for (const n of [current, second]) {
+        if (!n || n === c || n.csv !== csv) continue;
+        n.text = next;
+        clearTimeout(pendingNotes.get(n));
+        pendingNotes.delete(n);
+        n.sheetView?.refreshSoon();
+      }
       scheduleSave(c);
     };
-    showSheets([{ name: base(path), rows, shown: max, more: Math.max(0, rows.length - max) }], surface, onEdit);
+    c.sheetView = showSheets([{ name: base(path), rows: csv.rows, shown: 5000 }], surface, onEdit, path);
   },
 
   async sheet(path, token, c = current, surface = view, isStale = stale) {
     const sheets = await invoke('read_sheet', { path });
     if (isStale(token)) return;
-    showSheets(sheets, surface);
+    c.sheetView = showSheets(sheets, surface, null, path);
   },
 
   async pdf(path, token, c = current, surface = view, isStale = stale) {
     const buf = await invoke('read_bytes', { path });
     if (isStale(token)) return;
-    const doc = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
+    const task = pdfjs.getDocument({ data: new Uint8Array(buf) });
+    let doc;
+    try { doc = await task.promise; } catch (e) { task.destroy(); throw e; }
     if (isStale(token)) return doc.destroy();
     c.pdf = doc;
     const first = (await doc.getPage(1)).getViewport({ scale: 1 });
@@ -861,6 +987,7 @@ function layoutPdf(c = current, surface = view) {
     pagesInRange.delete(wrap);
     job.task?.cancel();
     job.canvas?.remove();
+    job.page?.cleanup();
   };
   let observing = true;
   const io = new IntersectionObserver(entries => {
@@ -915,8 +1042,8 @@ pdfResize.observe(view);
 pdfResize.observe(secondView);
 
 async function drawPage(doc, wrap, job, width, dpr, active) {
-  const page = await doc.getPage(+wrap.dataset.n);
-  if (!active()) return;
+  const page = job.page = await doc.getPage(+wrap.dataset.n);
+  if (!active()) return page.cleanup();
   const scale = width / page.getViewport({ scale: 1 }).width;
   const vp = page.getViewport({ scale: scale * dpr });
   const canvas = job.canvas = document.createElement('canvas');
@@ -945,14 +1072,15 @@ function focusPane(isSecond) {
 }
 
 function snapshotSecond() {
-  if (!second) return;
-  second.tab.text = second.text;
-  second.tab.editorState = second.ed?.state;
+  if (!second?.ready) return;
+  if (second.ed) second.tab.editorState = second.ed.state;
+  second.tab.preview = second.kind === 'md' && !second.editing;
   second.tab.scroll = (second.ed || secondView).scrollTop;
 }
 
 function disposeSecond() {
   if (!second) return;
+  closeSheetMenu();
   flushNote(second);
   second.stopPdf?.();
   second.pdf?.destroy();
@@ -1049,15 +1177,15 @@ async function showSecondFile(tab) {
   zoomStyle(kind, secondView);
   try {
     if (kind === 'md' || kind === 'txt') {
-      note.text = current?.path === path && current.text != null ? current.text :
-        tab.text ?? queuedSaves.get(path)?.text ?? await invoke('read_text', { path });
+      const text = await readNoteText(path, current);
       if (isStale()) return;
-      if (current?.path === path && current.text != null) note.text = current.text;
+      note.text = text;
       secondMode.hidden = kind !== 'md';
       if (tab.preview && kind === 'md') await showPreview(note, secondView);
-      else showEditor(tab.editorState?.doc === note.text ? tab.editorState : undefined, note, secondView);
+      else showEditor(stateFor(tab, text), note, secondView);
     } else await RENDER[kind](path, null, note, secondView, isStale);
     if (isStale()) return;
+    note.ready = true;
     if (tab.scroll) (note.ed || secondView).scrollTop = tab.scroll;
   } catch (error) {
     if (!isStale()) secondView.innerHTML = `<p class="empty">Açılamadı: ${esc(error)}</p>`;
@@ -1079,9 +1207,18 @@ secondTabsEl.addEventListener('click', event => {
 });
 $('#close-pane').onclick = closeSecondPane;
 secondTabsEl.addEventListener('wheel', event => { secondTabsEl.scrollLeft += event.deltaY + event.deltaX; }, { passive: true });
-for (const surface of [tabsEl, secondTabsEl, view, secondView]) {
+for (const surface of [tabsEl, secondTabsEl]) {
   surface.addEventListener('contextmenu', event => {
     if (event.defaultPrevented) return;
+    event.preventDefault();
+    showFmt(event.clientX, event.clientY, true);
+  });
+}
+for (const surface of [view, secondView]) {
+  surface.addEventListener('contextmenu', event => {
+    if (event.defaultPrevented) return;
+    // okunur içerik (önizleme, docx, pdf, resim): tarayıcının kendi menüsü açılsın
+    if (event.target.closest?.('.doc, .pdf, .img, iframe') || String(getSelection())) return;
     event.preventDefault();
     showFmt(event.clientX, event.clientY, true);
   });
@@ -1110,6 +1247,7 @@ function mountEditor(note, host, state) {
     doc: note.text,
     state,
     md: note.kind === 'md',
+    docKey: note.path,
     onChange: (text, editorView, changes) => {
       const source = [current, second].find(candidate => candidate?.ed?.view === editorView);
       if (!source || source.syncing) return;
@@ -1125,10 +1263,7 @@ function mountEditor(note, host, state) {
         } finally { other.syncing = false; }
       }
       for (const tab of [...tabs, ...secondTabs]) {
-        if (tab.path === source.path && tab !== source.tab && tab !== other?.tab) {
-          tab.text = text;
-          delete tab.editorState;
-        }
+        if (tab.path === source.path && tab !== source.tab && tab !== other?.tab) delete tab.editorState;
       }
       scheduleSave(source);
       refind(true);
@@ -1137,23 +1272,32 @@ function mountEditor(note, host, state) {
       'Mod-f': openFind,
       'Mod-b': f('bold'), 'Mod-i': f('italic'), 'Mod-Shift-s': f('strike'), 'Mod-k': f('link'),
       'Mod-h': f('heading'), 'Mod-`': f('code'), 'Mod-Shift-k': f('codeblock'),
+      'Mod-Shift-h': f('highlight'),
       'Mod-Shift-8': f('ul'), 'Mod-Shift-7': f('ol'), 'Mod-Shift-9': f('task'),
     },
     onPaste,
+    onCopy: text => copyText(text, 'Kod kopyalandı'),
     onContextMenu: ev => {
       ev.preventDefault();
       const owner = [current, second].find(candidate => candidate?.ed?.view.dom.contains(ev.target));
       if (owner) {
         focusPane(owner === second);
         owner.ed.focus();
+        // sağ tık kelimenin üstündeyse ve seçim yoksa kelimeyi seç:
+        // menüdeki biçimlendirme doğrudan o kelimeye uygulanır
+        const view = owner.ed.view;
+        if (view.state.selection.main.empty) {
+          const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
+          const word = pos == null ? null : view.state.wordAt(pos);
+          if (word) view.dispatch({ selection: { anchor: word.from, head: word.to } });
+        }
       }
+      if (ev.target.closest?.('.cm-table-block')) return true;   // tablo menüsü widget'ta
       showFmt(ev.clientX, ev.clientY);
       return true;
     },
     resolveImage: url => imgSrc(dir, url),
-    openLink: (href, wiki) => wiki
-      ? followLink(dir, /\.\w+$/.test(wiki) ? wiki : wiki + '.md')
-      : openHref(dir, href),
+    openLink: (href, wiki) => wiki ? followLink(dir, wikiHref(wiki)) : openHref(dir, href),
   });
 }
 
@@ -1164,12 +1308,57 @@ function imgSrc(dir, url) {
   return fileSrc(p.startsWith('/') ? p : findFile(resolve(dir, p)) || resolve(dir, p));
 }
 
-function openHref(dir, href) {
-  if (!href || href.startsWith('#')) return;
+function openHref(dir, href, page = null) {
+  if (!href) return;
+  if (href.startsWith('#')) return page ? scrollToAnchor(page, href.slice(1)) : jumpToHeading(href.slice(1));
   if (/^(https?|mailto):/i.test(href)) return invoke('plugin:opener|open_url', { url: href });
+  if (/^[a-z][\w+.-]*:/i.test(href)) return say('Bu bağlantı açılamaz: ' + href);
   let p;
   try { p = decodeURI(href); } catch { p = href; }
   followLink(dir, p);
+}
+
+// [[Not#Başlık|etiket]] hedefi → "Not.md#Başlık". Uzantı yalnız bilinen bir türse sayılır
+// ("Toplantı 05.12" bir not adıdır, .12 uzantısı değil).
+function wikiHref(target) {
+  const i = target.indexOf('#');
+  const name = (i < 0 ? target : target.slice(0, i)).trim();
+  const anchor = i < 0 ? '' : target.slice(i);
+  if (!name) return anchor;
+  return (KIND[ext(name)] ? name : name + '.md') + anchor;
+}
+
+// Başlık → kimlik: küçük harf, boşluk → "-", noktalama atılır.
+const slug = t => low(t).trim().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s+/g, '-');
+
+function scrollToAnchor(page, anchor) {
+  let a;
+  try { a = decodeURIComponent(anchor); } catch { a = anchor; }
+  const byId = id => page.querySelector(`[id="${CSS.escape('u-' + id)}"]`);
+  (byId(a) || byId(slug(a)))?.scrollIntoView({ block: 'start' });
+}
+
+// Açılan notta "#Başlık"a git (düzenleyicide o satıra, önizlemede o başlığa).
+function jumpToHeading(anchor) {
+  if (!anchor) return;
+  const note = focusedNote();
+  const ta = edOf();
+  if (!ta) {
+    const page = focusedView().querySelector('.mdprev');
+    if (page) scrollToAnchor(page, anchor);
+    return;
+  }
+  let a;
+  try { a = decodeURIComponent(anchor); } catch { a = anchor; }
+  const want = slug(a);
+  const v = ta.value;
+  let off = 0;
+  for (const line of v.split('\n')) {
+    const m = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/.exec(line);
+    if (m && slug(m[1]) === want) { ta.focus(); ta.setSelectionRange(off, off); return; }
+    off += line.length + 1;
+  }
+  if (note) say('Başlık bulunamadı: ' + a);
 }
 
 // Önizlemede "> [!note] Başlık" alıntılarını renkli kutuya çevirir.
@@ -1210,8 +1399,9 @@ async function showPreview(note = current, surface = view) {
   if ((note !== current && note !== second) || note.editing) return;
   const d = document.createElement('div');
   d.className = 'doc mdprev';
-  d.innerHTML = html;
+  d.append(safeHtml(html));
   calloutify(d);
+  codeCopyButtons(d);
   fixLinks(d, dirname(note.path));
   d.addEventListener('click', ev => {
     if (!ev.target.closest('a, input') && !String(getSelection())) toggleMode(note, surface);
@@ -1236,13 +1426,84 @@ modeBtn.onclick = () => toggleMode(current, view);
 secondMode.onclick = () => toggleMode(second, secondView);
 
 // [[Not]] → [Not](<Not.md>),  ![[resim.png]] → ![](<resim.png>)
+// Kod blokları ve satır içi kod (`...`) olduğu gibi kalır.
+const CODE_SPANS = /^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?(?:\n[ \t>]*\1[`~]*[ \t]*(?=\n|$)|$(?![\s\S]))|$)|(`+)[^`\n](?:[^\n]*?[^`\n])??\2(?!`)/gm;
+// ==vurgu== → <mark>vurgu</mark>: açılış ve kapanış işaretinin yanı boşluk olamaz
+const HIGHLIGHT = /==(?=\S)([^\n]*?\S)==/g;
 function wikify(text) {
-  return text.replace(/(!?)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (m, bang, target, label) => {
-    target = target.trim();
-    if (bang) return `![](<${target}>)`;
-    const file = /\.\w+$/.test(target) ? target : target + '.md';
-    return `[${label || target}](<${file}>)`;
-  });
+  const conv = part => part
+    .replace(/(!?)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (m, bang, target, label) => {
+      target = target.trim();
+      if (bang) return `![](<${target}>)`;
+      return `[${label || target}](<${wikiHref(target)}>)`;
+    })
+    .replace(HIGHLIGHT, '<mark>$1</mark>');
+  let out = '', last = 0;
+  for (const m of text.matchAll(CODE_SPANS)) {
+    out += conv(text.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + conv(text.slice(last));
+}
+
+// Önizleme HTML'i: notun içindeki ham HTML'den yalnız zararsız etiket ve
+// öznitelikler kalır. Betik, olay öznitelikleri (onerror=…), stil, form, iframe
+// vb. atılır; uygulama sayfasında Tauri API'sine erişen kod çalışamaz.
+const SAFE_TAGS = new Set(('a abbr b bdi bdo blockquote br caption cite code col colgroup dd del details dfn div dl dt em ' +
+  'figcaption figure h1 h2 h3 h4 h5 h6 hr i img input ins kbd li mark ol p pre q rp rt ruby s samp section small span ' +
+  'strong sub summary sup table tbody td tfoot th thead tr u ul var wbr').split(' '));
+const DROP_TAGS = new Set(('script style iframe frame frameset object embed applet link meta base template noscript ' +
+  'svg math form button textarea select option input audio video source track canvas dialog portal').split(' '));
+const SAFE_ATTRS = new Set(['href', 'src', 'alt', 'title', 'id', 'class', 'colspan', 'rowspan', 'align', 'start',
+  'reversed', 'type', 'checked', 'disabled', 'width', 'height', 'open', 'datetime', 'cite', 'lang', 'dir', 'span']);
+function safeHtml(html) {
+  const t = document.createElement('template');
+  t.innerHTML = html;              // şablon içeriği etkisizdir: resim yüklenmez, betik çalışmaz
+  const walk = parent => {
+    for (const el of [...parent.children]) {
+      const tag = el.localName;
+      if (tag === 'input' && el.getAttribute('type') === 'checkbox') {
+        // görev listesi kutusu
+      } else if (DROP_TAGS.has(tag)) { el.remove(); continue; }
+      else if (!SAFE_TAGS.has(tag)) { walk(el); el.replaceWith(...el.childNodes); continue; }
+      for (const { name, value } of [...el.attributes]) {
+        const v = value.replace(/[\u0000-\u0020]/g, '').toLowerCase();
+        const bad = !SAFE_ATTRS.has(name) ||
+          ((name === 'href' || name === 'src' || name === 'cite') && /^(javascript|vbscript|data|blob|file):/.test(v) &&
+            !(name === 'src' && /^data:image\/(png|jpe?g|gif|webp|bmp);/.test(v)));
+        if (bad) el.removeAttribute(name);
+      }
+      if (el.id) el.id = 'u-' + el.id;        // uygulamanın kimlikleriyle çakışmasın
+      if (el.hasAttribute('class')) {
+        const keep = el.getAttribute('class').split(/\s+/).filter(c => /^(language-[\w+#.-]+|footnote-[\w-]+)$/.test(c));
+        keep.length ? el.setAttribute('class', keep.join(' ')) : el.removeAttribute('class');
+      }
+      if (tag === 'input') el.setAttribute('disabled', '');
+      walk(el);
+    }
+  };
+  walk(t.content);
+  // başlıklara kimlik: [x](#başlık) bağlantıları çalışsın
+  for (const h of t.content.querySelectorAll('h1, h2, h3, h4, h5, h6')) if (!h.id) h.id = 'u-' + slug(h.textContent);
+  return t.content;
+}
+
+// Önizlemedeki kod bloklarının sağ üstüne "Kopyala" düğmesi.
+function codeCopyButtons(root) {
+  for (const pre of root.querySelectorAll('pre')) {
+    const code = pre.textContent;
+    if (!code) continue;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pre-copy';
+    b.textContent = 'Kopyala';
+    b.title = 'Kodu kopyala';
+    b.addEventListener('click', ev => { ev.stopPropagation(); copyText(code, 'Kod kopyalandı'); });
+    const wrap = document.createElement('div');
+    wrap.className = 'pre-wrap';
+    pre.replaceWith(wrap);
+    wrap.append(pre, b);
+  }
 }
 
 function fixLinks(el, dir) {
@@ -1254,9 +1515,7 @@ function fixLinks(el, dir) {
     a.addEventListener('click', ev => {
       ev.preventDefault();
       ev.stopPropagation();
-      const href = a.getAttribute('href');
-      if (href.startsWith('#')) return el.querySelector(decodeURI(href))?.scrollIntoView();
-      openHref(dir, href);
+      openHref(dir, a.getAttribute('href'), el);
     });
   }
 }
@@ -1269,16 +1528,34 @@ function findFile(abs) {
   return all.find(p => base(p).toLocaleLowerCase('tr') === name) || null;
 }
 
-async function followLink(dir, href) {
-  const p = findFile(resolve(dir, href));
-  if (p) return openFile(p);
+const allDirs = (list = tree, acc = new Set([root])) => {
+  for (const e of list) if (e.dir) { acc.add(e.path); allDirs(e.children, acc); }
+  return acc;
+};
+
+async function followLink(dir, link) {
+  const hash = link.indexOf('#');
+  const href = hash < 0 ? link : link.slice(0, hash);
+  const anchor = hash < 0 ? '' : link.slice(hash + 1);
+  if (!href) return jumpToHeading(anchor);
+  const abs = resolve(dir, href);
+  const go = async p => { await openFile(p); jumpToHeading(anchor); };
+  const p = findFile(abs);
+  if (p) return go(p);
+  // kasanın dışı ya da gizli klasör: listede yok, olduğu yerden açmayı dene
+  const inVault = abs.startsWith(root + '/') && !abs.slice(root.length).split('/').some(x => x.startsWith('.'));
+  if (!inVault) return go(abs);
   if (ext(href) === 'md') {
-    const stem = resolve(dir, href.slice(0, -3));
+    const stem = abs.slice(0, -3);
     const textFile = findFile(stem + '.txt') || findFile(stem);
-    if (textFile) return openFile(textFile);
-    const np = await invoke('create_note', { dir, name: base(href) });
-    await loadTree();
-    return openFile(np);
+    if (textFile) return go(textFile);
+    // yeni not, bağlantının gösterdiği klasörde (klasör yoksa oluşturulmaz)
+    if (!allDirs().has(dirname(abs))) return say('Klasör yok: ' + dirname(abs));
+    try {
+      const np = await invoke('create_note', { dir: dirname(abs), name: base(abs) });
+      await loadTree();
+      return go(np);
+    } catch (e) { return say(String(e), 0); }
   }
   say('Bulunamadı: ' + href);
 }
@@ -1294,9 +1571,18 @@ function insert(ta, s) { replace(ta, ta.selectionStart, ta.selectionEnd, s); }
 const fmtEl = $('#fmt');
 
 // **seçim** — zaten sarılıysa kaldırır
+// Ardışık aynı karakter sayısı ("***x***": 3) — italik/kalın ayrımı için.
+const runBefore = (v, i, ch) => { let n = 0; while (i - n > 0 && v[i - n - 1] === ch) n++; return n; };
+const runAfter = (v, i, ch) => { let n = 0; while (v[i + n] === ch) n++; return n; };
 function wrap(ta, mark, endMark = mark, ph = 'metin') {
   const { selectionStart: a, selectionEnd: b, value: v } = ta;
-  if (v.slice(a - mark.length, a) === mark && v.slice(b, b + endMark.length) === endMark) {
+  let wrapped = v.slice(a - mark.length, a) === mark && v.slice(b, b + endMark.length) === endMark;
+  if (wrapped && (mark === '*' || mark === '**')) {
+    // "**x**" içinde italik: kalın işaretleri italik sayılmasın; "***x***" ikisini de taşır
+    const n1 = runBefore(v, a, '*'), n2 = runAfter(v, b, '*');
+    wrapped = mark === '*' ? n1 % 2 === 1 && n2 % 2 === 1 : n1 >= 2 && n2 >= 2;
+  }
+  if (wrapped) {
     return replace(ta, a - mark.length, b + endMark.length, v.slice(a, b), a - mark.length, b - mark.length);
   }
   const inner = v.slice(a, b) || ph;
@@ -1304,9 +1590,10 @@ function wrap(ta, mark, endMark = mark, ph = 'metin') {
 }
 
 // seçili satırların başına önek ekler / kaldırır
+const lineStart = (v, i) => i <= 0 ? 0 : v.lastIndexOf('\n', i - 1) + 1;
 function lines(ta, fn) {
   const v = ta.value;
-  const a = v.lastIndexOf('\n', ta.selectionStart - 1) + 1;
+  const a = lineStart(v, ta.selectionStart);
   let b = v.indexOf('\n', ta.selectionEnd - (ta.selectionEnd > ta.selectionStart && v[ta.selectionEnd - 1] === '\n' ? 1 : 0));
   if (b < 0) b = v.length;
   const out = v.slice(a, b).split('\n').map(fn).join('\n');
@@ -1315,7 +1602,7 @@ function lines(ta, fn) {
 const LIST = /^(\s*)(- \[[ xX]\] |[-*+] |\d+\. |> )/;
 function prefix(ta, p) {
   const v = ta.value;
-  const a = v.lastIndexOf('\n', ta.selectionStart - 1) + 1;
+  const a = lineStart(v, ta.selectionStart);
   const first = v.slice(a, v.indexOf('\n', a) < 0 ? v.length : v.indexOf('\n', a));
   const has = first.replace(/^\s*/, '').startsWith(p === '1. ' ? '1. ' : p);
   let n = 0;
@@ -1336,17 +1623,20 @@ function heading(ta) {
   });
 }
 
-function block(ta, text, selOff = 0, selLen = 0) {
-  const { selectionStart: a, value: v } = ta;
+// keep: seçili metni silme, bloğu seçimin arkasına ekle (tablo, çizgi)
+function block(ta, text, selOff = 0, selLen = 0, keep = false) {
+  const { value: v } = ta;
+  const a = keep ? ta.selectionEnd : ta.selectionStart;
   const pre = a === 0 || v[a - 1] === '\n' ? (a === 0 || v[a - 2] === '\n' ? '' : '\n') : '\n\n';
   const start = a + pre.length + selOff;
-  replace(ta, a, ta.selectionEnd, pre + text + '\n', start, start + selLen);
+  replace(ta, a, keep ? a : ta.selectionEnd, pre + text + '\n', start, start + selLen);
 }
 
 const FMT = {
   bold: ta => wrap(ta, '**'),
   italic: ta => wrap(ta, '*'),
   strike: ta => wrap(ta, '~~'),
+  highlight: ta => wrap(ta, '==', '==', 'vurgu'),
   code: ta => wrap(ta, '`', '`', 'kod'),
   heading,
   ul: ta => prefix(ta, '- '),
@@ -1369,8 +1659,8 @@ const FMT = {
     const txt = t || 'bağlantı';
     replace(ta, a, b, `[${txt}](https://)`, a + txt.length + 3, a + txt.length + 11);
   },
-  table: ta => block(ta, '| Başlık | Başlık |\n| --- | --- |\n|  |  |\n|  |  |', 2, 6),
-  hr: ta => block(ta, '---'),
+  table: ta => block(ta, '| Başlık | Başlık |\n| --- | --- |\n|  |  |\n|  |  |', 2, 6, true),
+  hr: ta => block(ta, '---', 0, 0, true),
 };
 
 Object.assign(FMT, {
@@ -1378,7 +1668,7 @@ Object.assign(FMT, {
   copy: () => document.execCommand('copy'),
   paste: ta => navigator.clipboard.readText().then(text => {
     if (ta !== edOf()) return;
-    const rows = tabSeparatedRows(text);
+    const rows = tableTarget(ta) && tabSeparatedRows(text);
     if (rows) pasteTable(ta, rows);
     else insert(ta, text);
   }).catch(() => say('Yapıştırmak için Ctrl+V')),
@@ -1394,9 +1684,10 @@ function showFmt(x, y, layoutsOnly = false) {
     if (layout !== 'close') button.setAttribute('aria-pressed', String(layout === split));
   }
   fmtEl.hidden = false;
-  const r = fmtEl.getBoundingClientRect();
-  fmtEl.style.left = Math.min(x, innerWidth - r.width - 6) + 'px';
-  fmtEl.style.top = Math.max(6, Math.min(y, innerHeight - r.height - 6)) + 'px';
+  // ölçü offsetWidth/offsetHeight: açılış animasyonundaki ölçek genişliği bozmasın
+  const w = fmtEl.offsetWidth, h = fmtEl.offsetHeight;
+  fmtEl.style.left = Math.max(6, Math.min(x, innerWidth - w - 6)) + 'px';
+  fmtEl.style.top = Math.max(6, Math.min(y, innerHeight - h - 6)) + 'px';
 }
 const hideFmt = () => { fmtEl.hidden = true; };
 fmtEl.addEventListener('mousedown', ev => ev.preventDefault()); // textarea odağı kaybolmasın
@@ -1419,24 +1710,40 @@ function mdLink(abs, path = focusedNote().path) {
   return IMG.test(abs) ? `![](<${rel}>)` : `[${base(abs)}](<${rel}>)`;
 }
 
+// Tablo yalnız Markdown notunda ve kod bloğunun dışında tabloya çevrilir.
+function tableTarget(ta) {
+  if (focusedNote()?.kind !== 'md') return false;
+  const before = ta.value.slice(0, ta.selectionStart);
+  const fences = before.match(/^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(```|~~~)/gm);
+  return !fences || fences.length % 2 === 0;
+}
+
 function clipboardTable(clipboard) {
   if (!clipboard) return null;
   const html = clipboard.getData('text/html');
   if (html) {
     const template = document.createElement('template');
     template.innerHTML = html;
-    const tables = template.content.querySelectorAll('table');
+    const content = template.content;
+    for (const junk of content.querySelectorAll('style, script, meta, title, link')) junk.remove();
+    const tables = content.querySelectorAll('table');
+    // Panoda tablodan başka metin de varsa (sayfadan seçilmiş bölüm) dokunma.
     if (tables.length === 1 && !tables[0].querySelector('[rowspan], [colspan]')) {
+      const rest = content.textContent.replace(tables[0].textContent, '').trim();
       const rows = Array.from(tables[0].rows, row => Array.from(row.cells, cell => cell.textContent));
-      if (isRectangularTable(rows)) return rows;
+      if (!rest && isRectangularTable(rows)) return rows;
     }
+    if (tables.length) return null;
   }
   return tabSeparatedRows(clipboard.getData('text/plain'));
 }
 
+// Sekmeyle ayrılmış düz metin: girintili kod (satır başında boşluk/sekme) tablo sayılmaz.
 function tabSeparatedRows(text) {
   text = text.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
-  const rows = text.split('\n').map(line => line.split('\t'));
+  const lines = text.split('\n');
+  if (lines.some(line => /^\s/.test(line))) return null;
+  const rows = lines.map(line => line.split('\t'));
   return isRectangularTable(rows) ? rows : null;
 }
 
@@ -1453,126 +1760,794 @@ function pasteTable(ta, rows) {
   replace(ta, selectionStart, selectionEnd, prefix + lines.join('\n') + '\n\n');
 }
 
+let pasteSeq = 0;
 function onPaste(ev) {
   const ta = edOf();
-  const rows = ta && clipboardTable(ev.clipboardData);
+  const rows = ta && tableTarget(ta) && clipboardTable(ev.clipboardData);
   if (rows) {
     ev.preventDefault();
     pasteTable(ta, rows);
     return true;
   }
   const note = focusedNote();
-  if (note?.kind !== 'md') return false;
+  if (note?.kind !== 'md' || !ta) return false;
   const items = [...(ev.clipboardData?.items || [])].filter(i => i.kind === 'file' && i.type.startsWith('image/'));
   if (!items.length) return false;
   ev.preventDefault();
   const c = note;
+  // Bağlantı hemen, yapıştırılan yere eklenir; dosya arkadan kaydedilir.
+  const files = items.map(it => {
+    const f = it.getAsFile();
+    const x = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+    const name = `resim-${stamp()}-${++pasteSeq}.${x}`;
+    const abs = dirname(c.path) + '/ekler/' + name;
+    return { f, name, link: mdLink(abs, c.path) };
+  });
+  insert(ta, files.map(x => x.link + '\n').join(''));
   (async () => {
-    for (const it of items) {
-      const f = it.getAsFile();
-      const data = await new Promise(res => {
+    for (const { f, name, link } of files) {
+      const data = await new Promise((res, rej) => {
         const r = new FileReader();
         r.onload = () => res(String(r.result).split(',')[1]);
+        r.onerror = () => rej(r.error);
         r.readAsDataURL(f);
       });
-      const x = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
-      const abs = await invoke('save_attachment', { dir: dirname(c.path), name: `resim-${stamp()}.${x}`, data });
-      if ((c === current || c === second) && ta === c.ed) insert(ta, mdLink(abs, c.path) + '\n');
+      const abs = await invoke('save_attachment', { dir: dirname(c.path), name, data });
+      const real = mdLink(abs, c.path);
+      // aynı adda dosya varmış: kaydedilen adı bağlantıya yansıt
+      if (real !== link && c.ed) {
+        const i = c.ed.value.indexOf(link);
+        const d = real.length - link.length;
+        const shift = x => (x > i ? x + d : x);
+        if (i >= 0) c.ed.replaceRange(i, i + link.length, real, shift(c.ed.selectionStart), shift(c.ed.selectionEnd));
+      }
     }
     await loadTree();
     if (c === current || c === second) c.ed?.refresh();
-  })().catch(e => say(String(e), 0));
+  })().catch(e => say('Resim kaydedilemedi: ' + e, 0));
   return true;
 }
 
 // ---------- tablo (xlsx / csv) ----------
-function showSheets(sheets, surface = view, onEdit = null) {
+const sheetMenu = $('#sheetmenu');
+let sheetMenuApply = null;
+const wrappedSheets = new Set(); // oturum boyunca dosya başına görünüm tercihi
+
+sheetMenu.addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-act], button[data-fill]');
+  if (!b || b.disabled) return;
+  const apply = sheetMenuApply;
+  closeSheetMenu();
+  const act = b.dataset.act ?? ('fill:' + (b.dataset.fill === 'none' ? '' : b.dataset.fill));
+  apply?.(act);
+});
+function closeSheetMenu() {
+  sheetMenu.hidden = true;
+  sheetMenuApply = null;
+}
+document.addEventListener('pointerdown', ev => {
+  if (!sheetMenu.hidden && !sheetMenu.contains(ev.target)) closeSheetMenu();
+}, true);
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && !sheetMenu.hidden) { closeSheetMenu(); ev.preventDefault(); }
+});
+
+// hücre dolgusu (Excel'deki boyama): dosya + sayfa başına saklanır
+const FILL_COLORS = [
+  ['Sarı', '#ffe066'], ['Yeşil', '#9ee493'], ['Mavi', '#8ecdf7'], ['Pembe', '#ffb3c1'],
+  ['Turuncu', '#ffc078'], ['Mor', '#c8b6f9'], ['Gri', '#d5dae1'],
+];
+// eski soluk palet: kayıtlı dolgular yeni canlı tonlara taşınır
+const LEGACY_FILLS = {
+  '#fff2cc': '#ffe066', '#d9ead3': '#9ee493', '#cfe2f3': '#8ecdf7', '#f4cccc': '#ffb3c1',
+  '#fce5cd': '#ffc078', '#d9d2e9': '#c8b6f9', '#e7e6e6': '#d5dae1',
+};
+const sheetFills = new Map(JSON.parse(store.get('sheetFills') || '[]').map(([k, list]) =>
+  [k, new Map(list.map(([id, color]) => [id, LEGACY_FILLS[String(color).toLowerCase()] || color]))]));
+const saveSheetFills = () => store.set('sheetFills', JSON.stringify([...sheetFills].map(([k, m]) => [k, [...m]])));
+
+function fillSwatch(name, color, pressed) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.dataset.fill = color;
+  b.title = name;
+  b.setAttribute('aria-label', name);
+  b.setAttribute('aria-pressed', String(Boolean(pressed)));
+  if (color === 'none') b.textContent = '×';
+  else b.style.background = color;
+  return b;
+}
+
+function openSheetMenu(x, y, items) {
+  sheetMenu.replaceChildren();
+  for (const it of items) {
+    if (it.sep) {
+      const line = document.createElement('div');
+      line.className = 'sep';
+      sheetMenu.append(line);
+      continue;
+    }
+    if (it.palette) {
+      const wrap = document.createElement('div');
+      wrap.className = 'fill-palette';
+      const title = document.createElement('div');
+      title.className = 'fill-title';
+      title.textContent = 'Dolgu rengi';
+      const swatches = document.createElement('div');
+      swatches.className = 'fill-swatches';
+      for (const [name, color] of FILL_COLORS) swatches.append(fillSwatch(name, color, color === it.current));
+      swatches.append(fillSwatch('Dolguyu kaldır', 'none', !it.current));
+      wrap.append(title, swatches);
+      sheetMenu.append(wrap);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.act = it.act;
+    b.textContent = it.label;
+    b.disabled = Boolean(it.disabled);
+    sheetMenu.append(b);
+  }
+  sheetMenu.hidden = false;
+  sheetMenu.style.left = Math.max(0, Math.min(x, innerWidth - sheetMenu.offsetWidth - 4)) + 'px';
+  sheetMenu.style.top = Math.max(0, Math.min(y, innerHeight - sheetMenu.offsetHeight - 4)) + 'px';
+}
+
+// Hücre seçimi Excel gibi çalışır: tek tık seçer, çift tık / F2 / yazı düzenler,
+// Delete seçili hücrelerin içeriğini siler. Satır-sütun işlemleri sağ tık menüsünde.
+function showSheets(sheets, surface = view, onEdit = null, key = '') {
   if (!sheets.length) { surface.innerHTML = '<p class="empty">Boş</p>'; return; }
+  const editable = Boolean(onEdit);
   const tabs = document.createElement('div');
   tabs.className = 'tabs';
   const body = document.createElement('div');
-  const show = i => {
-    [...tabs.children].forEach((b, j) => b.classList.toggle('on', i === j));
+  body.className = 'sheet-body' + (editable ? ' editable' : '');
+  body.classList.toggle('wrap', wrappedSheets.has(key));
+  let si = 0, rows = sheets[0].rows, width = 1, shown = 1, table = null;
+  const cur = { r: 0, k: 0 };
+  let anchor = { r: 0, k: 0 };
+  let painted = [];
+  let edit = null;                        // { td, r, k, before }
+
+  const cell = (r, k) => table?.rows[r]?.cells[k + 1] || null;
+  const region = () => ({
+    r1: Math.min(cur.r, anchor.r), r2: Math.max(cur.r, anchor.r),
+    k1: Math.min(cur.k, anchor.k), k2: Math.max(cur.k, anchor.k),
+  });
+
+  // Hücre dolgusu (Excel'deki "boyama"): dosya + sayfa bazında saklanır.
+  const fillKey = () => (key ? `${key}#${si}` : '');
+  const fillOf = (r, k) => sheetFills.get(fillKey())?.get(`${r},${k}`) || '';
+  const commonFill = () => {
+    const { r1, r2, k1, k2 } = region();
+    let color = null;
+    for (let r = r1; r <= r2; r++) {
+      for (let k = k1; k <= k2; k++) {
+        const value = fillOf(r, k);
+        if (color === null) color = value;
+        else if (color !== value) return '';
+      }
+    }
+    return color ?? '';
+  };
+  let filledTds = [];
+  const paintFills = () => {
+    for (const td of filledTds) td.style.backgroundColor = '';
+    filledTds = [];
+    const fills = sheetFills.get(fillKey());
+    if (!fills) return;
+    for (const [id, color] of fills) {
+      const [r, k] = id.split(',').map(Number);
+      if (!(r >= 0 && r < shown && k >= 0 && k < width)) continue;
+      const td = cell(r, k);
+      if (td) { td.style.backgroundColor = color; filledTds.push(td); }
+    }
+  };
+  const applyFill = color => {
+    if (!key) return;
+    const { r1, r2, k1, k2 } = region();
+    let fills = sheetFills.get(fillKey());
+    if (!fills) { fills = new Map(); sheetFills.set(fillKey(), fills); }
+    for (let r = r1; r <= r2; r++) {
+      for (let k = k1; k <= k2; k++) {
+        const id = `${r},${k}`;
+        if (color) fills.set(id, color); else fills.delete(id);
+      }
+    }
+    if (!fills.size) sheetFills.delete(fillKey());
+    saveSheetFills();
+    paintFills();
+    document.dispatchEvent(new CustomEvent('sheet-fills', { detail: fillKey() }));
+  };
+
+  const paint = () => {
+    for (const td of painted) td.classList.remove('sel', 'cur');
+    painted = [];
+    if (!table) return;
+    const { r1, r2, k1, k2 } = region();
+    const wholeRows = k1 === 0 && k2 === width - 1;
+    for (let r = r1; r <= r2; r++) {
+      if (wholeRows) {
+        const n = table.rows[r]?.cells[0];
+        if (n) { n.classList.add('sel'); painted.push(n); }
+      }
+      for (let k = k1; k <= k2; k++) {
+        const td = cell(r, k);
+        if (!td) continue;
+        td.classList.add('sel');
+        if (r === cur.r && k === cur.k) td.classList.add('cur');
+        painted.push(td);
+      }
+    }
+  };
+
+  const focusCell = () => cell(cur.r, cur.k)?.focus({ preventScroll: true });
+  const reveal = () => cell(cur.r, cur.k)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+  const select = (r, k, extend = false, focus = true) => {
+    const rr = Math.max(0, Math.min(r, shown - 1));
+    const kk = Math.max(0, Math.min(k, width - 1));
+    if (!extend) anchor = { r: rr, k: kk };
+    cur.r = rr;
+    cur.k = kk;
+    paint();
+    if (focus) { focusCell(); reveal(); }
+  };
+
+  // Satır numarası: satırın tamamını seçer (aktif hücre ilk sütun).
+  const selectRows = (r, extend = false) => {
+    const rr = Math.max(0, Math.min(r, shown - 1));
+    if (!extend) anchor.r = rr;
+    anchor.k = width - 1;
+    cur.r = rr;
+    cur.k = 0;
+    paint();
+    focusCell();
+    reveal();
+  };
+
+  const clampSelection = () => {
+    cur.r = Math.max(0, Math.min(cur.r, shown - 1));
+    cur.k = Math.max(0, Math.min(cur.k, width - 1));
+    anchor.r = Math.max(0, Math.min(anchor.r, shown - 1));
+    anchor.k = Math.max(0, Math.min(anchor.k, width - 1));
+  };
+
+  const put = (r, k, v) => {
+    while (rows.length <= r) rows.push([]);
+    while (rows[r].length <= k) rows[r].push('');
+    rows[r][k] = v;
+  };
+  const writeCell = (r, k, v) => { put(r, k, v); onEdit?.(); };
+
+  // Hücre metni; başlık satırındaki sütun tutamacı (.col-grip) korunur.
+  const setText = (td, v, grip = td.querySelector('.col-grip')) => {
+    td.textContent = v;
+    if (grip) td.append(grip);
+  };
+  const textOf = td => {
+    const grip = td.querySelector('.col-grip');
+    return grip ? [...td.childNodes].filter(n => n !== grip).map(n => n.textContent).join('') : td.textContent;
+  };
+
+  // imleç metnin sonuna; başlık hücresinde tutamacın önüne (yazılan harf tutamaca girmesin)
+  const caretEnd = td => {
+    const rng = document.createRange();
+    const grip = td.querySelector('.col-grip');
+    if (grip) { rng.setStartBefore(grip); rng.collapse(true); }
+    else { rng.selectNodeContents(td); rng.collapse(false); }
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(rng);
+  };
+
+  // Düzenlemeyi bitirir. Değer değişmediyse dosyaya dokunulmaz; Esc satırı eski hâline döndürür.
+  const commit = cancel => {
+    if (!edit) return;
+    const { td, r, k, before, row, count, grip } = edit;
+    edit = null;
+    let value;
+    if (cancel) {
+      value = before;
+      // aynı dizi yerinde geri yüklenir: satır dosyadaki özgün hâliyle yazılsın
+      if (row && rows[r]) rows[r].splice(0, rows[r].length, ...row);
+      else if (!row) rows.length = count;
+      onEdit?.();
+    } else {
+      value = textOf(td);
+      if (value !== (rows[r]?.[k] ?? '')) writeCell(r, k, value);
+    }
+    td.removeAttribute('contenteditable');
+    td.removeAttribute('spellcheck');
+    td.classList.remove('editing');
+    setText(td, value, grip);
+    paint();
+  };
+
+  const editCell = replace => {
+    if (!editable || edit) return;
+    const td = cell(cur.r, cur.k);
+    if (!td) return;
+    edit = { td, r: cur.r, k: cur.k, before: rows[cur.r]?.[cur.k] ?? '', row: rows[cur.r] && [...rows[cur.r]], count: rows.length,
+      grip: td.querySelector('.col-grip') };
+    td.setAttribute('contenteditable', 'plaintext-only');
+    td.setAttribute('spellcheck', 'false');
+    td.classList.add('editing');
+    anchor = { ...cur };
+    paint();
+    td.focus({ preventScroll: true });
+    if (replace !== undefined) {
+      setText(td, replace);
+      writeCell(cur.r, cur.k, replace);
+    }
+    caretEnd(td);
+  };
+
+  const clearSelection = () => {
+    if (!editable) return;
+    commit();
+    const { r1, r2, k1, k2 } = region();
+    for (let r = r1; r <= r2; r++) {
+      for (let k = k1; k <= k2; k++) {
+        if ((rows[r]?.[k] ?? '') !== '') put(r, k, '');
+        const td = cell(r, k);
+        if (td) setText(td, '');
+      }
+    }
+    onEdit?.();
+  };
+
+  const selectionTsv = () => {
+    const { r1, r2, k1, k2 } = region();
+    const lines = [];
+    for (let r = r1; r <= r2; r++) {
+      const cells = [];
+      for (let k = k1; k <= k2; k++) cells.push(rows[r]?.[k] ?? '');
+      lines.push(cells.join('\t'));
+    }
+    return lines.join('\n');
+  };
+
+  const addRow = () => {
+    const limit = sheets[si].shown ?? rows.length;
+    if (rows.length >= limit) return false;
+    rows.push(Array(width).fill(''));
+    onEdit?.();
+    render(si);
+    return true;
+  };
+
+  const move = (dr, dk, extend = false, grow = false) => {
+    let r = cur.r + dr;
+    if (dr > 0 && r >= shown) r = grow && addRow() ? rows.length - 1 : shown - 1;
+    select(r, cur.k + dk, extend);
+  };
+
+  const tab = (dir, grow = false) => {
+    let r = cur.r, k = cur.k + dir;
+    if (k >= width) { k = 0; r++; }
+    else if (k < 0) { k = width - 1; r--; }
+    if (r >= shown) {
+      if (dir > 0 && grow && addRow()) r = rows.length - 1;
+      else { r = shown - 1; k = width - 1; }
+    }
+    if (r < 0) { r = 0; k = 0; }
+    select(r, k);
+  };
+
+  const render = i => {
+    si = i;
     const s = sheets[i];
-    const width = Math.max(0, ...s.rows.map(r => r.length));
+    rows = s.rows;
+    width = Math.max(1, ...rows.map(r => r.length));
+    shown = Math.max(1, Math.min(s.shown ?? rows.length, rows.length));
+    [...tabs.children].forEach((b, j) => b.classList.toggle('on', j === si));
     let h = '<table class="grid">';
-    const ce = onEdit ? ' contenteditable="plaintext-only" spellcheck="false"' : '';
+    const row0 = s.row0 || 0;
     const row = (r, n) => {
-      let t = `<tr><td class="n">${n + 1}</td>`;
-      for (let k = 0; k < width; k++) t += `<td${ce}>${esc(r[k] ?? '')}</td>`;
+      let t = `<tr><td class="n">${row0 + n + 1}</td>`;
+      for (let k = 0; k < width; k++) t += `<td tabindex="-1">${esc(r[k] ?? '')}</td>`;
       return t + '</tr>';
     };
-    s.rows.slice(0, s.shown ?? s.rows.length).forEach((r, n) => { h += row(r, n); });
+    rows.slice(0, shown).forEach((r, n) => { h += row(r, n); });
     h += '</table>';
-    if (s.more) h += `<p class="more">… ${s.more} satır daha gösterilmedi</p>`;
+    const more = s.shown != null ? Math.max(0, rows.length - s.shown) : s.more;
+    if (more) h += `<p class="more">… ${more} satır daha gösterilmedi</p>`;
     if (focusedView() === surface) hits = [];
+    const hadFocus = body.contains(document.activeElement);
     body.innerHTML = h;
+    table = body.querySelector('table.grid');
+    enableColumnResize(table, key ? `${key}#${si}` : '');
+    painted = [];
+    clampSelection();
+    paintFills();
+    paint();
+    if (hadFocus) focusCell();
     if (focusedView() === surface) refind();
   };
-  if (onEdit) {
-    body.classList.add('editable');
-    const cellPos = td => [td.parentElement.rowIndex, td.cellIndex - 1];
-    body.addEventListener('input', ev => {
-      const td = ev.target.closest?.('td');
-      if (!td || td.classList.contains('n')) return;
-      const [r, k] = cellPos(td);
-      const rows = sheets[0].rows;
-      while (rows[r].length <= k) rows[r].push('');
-      rows[r][k] = td.textContent.replace(/\r?\n/g, ' ');
-      onEdit();
-    });
-    body.addEventListener('keydown', ev => {
-      const td = ev.target.closest?.('td');
-      if (!td || ev.key !== 'Enter' || ev.isComposing) return;
-      ev.preventDefault();
-      const tr = td.parentElement;
-      const [r, k] = cellPos(td);
-      const rows = sheets[0].rows;
-      let next = ev.shiftKey ? tr.previousElementSibling : tr.nextElementSibling;
-      if (!next && !ev.shiftKey && r === rows.length - 1) {
-        // son satırda Enter: yeni satır ekle
-        rows.push(Array(Math.max(1, tr.cells.length - 1)).fill(''));
-        tr.insertAdjacentHTML('afterend', tr.outerHTML.replace(/<td contenteditable([^>]*)>[\s\S]*?<\/td>/g, '<td contenteditable$1></td>'));
-        next = tr.nextElementSibling;
-        next.cells[0].textContent = r + 2;
-        onEdit();
+
+  // Satır numarasına tıkla: satırın tamamını seç (sürükleyerek birden çok satır).
+  body.addEventListener('mousedown', ev => {
+    if (ev.button !== 0) return;
+    const td = ev.target.closest?.('td.n');
+    if (!td || !table?.contains(td)) return;
+    if (edit) commit();
+    selectRows(td.parentElement.rowIndex, ev.shiftKey);
+    const drag = e => {
+      if (!(e.buttons & 1)) return stop();
+      const over = e.target.closest?.('td.n');
+      if (!over || !table?.contains(over)) return;
+      const r = over.parentElement.rowIndex;
+      if (r !== cur.r) { cur.r = Math.max(0, Math.min(r, shown - 1)); paint(); }
+    };
+    const stop = () => { body.removeEventListener('mouseover', drag); removeEventListener('mouseup', stop, true); };
+    body.addEventListener('mouseover', drag);
+    addEventListener('mouseup', stop, true);
+  });
+
+  body.addEventListener('mousedown', ev => {
+    if (ev.button !== 0) return;
+    const td = ev.target.closest?.('td');
+    if (!td || td.classList.contains('n') || ev.target.closest('.col-grip')) return;
+    if (edit && edit.td === td) return;
+    if (edit) commit();
+    select(td.parentElement.rowIndex, td.cellIndex - 1, ev.shiftKey);
+    if (!editable) return;                 // salt okunurda tarayıcının metin seçimi çalışsın
+    const drag = e => {
+      if (!(e.buttons & 1)) return stop();
+      const over = e.target.closest?.('td');
+      if (!over || over.classList.contains('n') || !table?.contains(over)) return;
+      const r = over.parentElement.rowIndex, k = over.cellIndex - 1;
+      if (r !== cur.r || k !== cur.k) select(r, k, true, false);
+    };
+    const stop = () => { body.removeEventListener('mouseover', drag); removeEventListener('mouseup', stop, true); };
+    body.addEventListener('mouseover', drag);
+    addEventListener('mouseup', stop, true);
+  });
+
+  body.addEventListener('dblclick', ev => {
+    const td = ev.target.closest?.('td');
+    if (!td || td.classList.contains('n') || ev.target.closest('.col-grip')) return;
+    select(td.parentElement.rowIndex, td.cellIndex - 1);
+    editCell();
+  });
+
+  body.addEventListener('input', ev => {
+    const td = ev.target.closest?.('td');
+    if (!td || !edit || edit.td !== td) return;
+    writeCell(edit.r, edit.k, textOf(td));
+  });
+
+  body.addEventListener('focusout', ev => {
+    if (edit && ev.target === edit.td) commit();
+  });
+
+  const pasteGrid = text => {
+    if (!text) return;
+    const grid = text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map(line => line.split('\t'));
+    const r0 = cur.r, k0 = cur.k;
+    grid.forEach((line, dr) => line.forEach((v, dk) => put(r0 + dr, k0 + dk, v)));
+    onEdit?.();
+    anchor = { r: r0, k: k0 };
+    render(si);
+    select(r0 + grid.length - 1, k0 + Math.max(...grid.map(l => l.length)) - 1, true);
+  };
+  let pasteWait = 0;
+  const onDocPaste = ev => {
+    if (!body.isConnected) { document.removeEventListener('paste', onDocPaste, true); return; }
+    if (!editable || edit || !body.contains(document.activeElement)) return;
+    clearTimeout(pasteWait);
+    pasteWait = 0;
+    ev.preventDefault();
+    ev.stopPropagation();
+    pasteGrid(ev.clipboardData?.getData('text/plain'));
+  };
+  if (editable) document.addEventListener('paste', onDocPaste, true);
+
+  body.addEventListener('contextmenu', ev => {
+    const td = ev.target.closest?.('td');
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!td || !table?.contains(td)) return;
+    const r = td.parentElement.rowIndex;
+    if (td.classList.contains('n')) {
+      if (edit) commit();
+      selectRows(r);
+    } else {
+      const k = td.cellIndex - 1;
+      const g = region();
+      if (r < g.r1 || r > g.r2 || k < g.k1 || k > g.k2) select(r, k);
+      commit();
+    }
+    sheetMenuApply = act => {
+      if (!body.isConnected) return;
+      if (act.startsWith('fill:')) { applyFill(act.slice(5)); return; }
+      if (!editable) return;
+      const { r1, r2, k1, k2 } = region();
+      rows = sheets[si].rows;
+      const pad = () => rows.forEach(x => { while (x.length < width) x.push(''); });
+      if (act === 'rowadd') {
+        pad();
+        rows.splice(r1, 0, Array(width).fill(''));
+      } else if (act === 'rowdel') {
+        const keep = rows.length - (r2 - r1 + 1);
+        rows.splice(r1, r2 - r1 + 1);
+        if (!rows.length || keep < 1) rows.push(Array(width).fill(''));
+      } else if (act === 'coladd') {
+        pad();
+        rows.forEach(x => x.splice(k1, 0, ''));
+        if (key) colWidths.delete(`${key}#${si}`);
+      } else if (act === 'coldel') {
+        if (width - (k2 - k1 + 1) < 1) return;
+        rows.forEach(x => x.splice(k1, k2 - k1 + 1));
+        if (key) colWidths.delete(`${key}#${si}`);
+      } else return;
+      onEdit?.();
+      render(si);
+      select(r1, k1);
+    };
+    const range = region();
+    const rangeRows = range.r2 - range.r1 + 1;
+    const rangeCols = range.k2 - range.k1 + 1;
+    const fillItem = { palette: true, current: commonFill() };
+    if (!editable) {
+      openSheetMenu(ev.clientX, ev.clientY, [fillItem]);
+      return;
+    }
+    openSheetMenu(ev.clientX, ev.clientY, [
+      fillItem,
+      { sep: true },
+      { act: 'rowadd', label: 'Üstüne satır ekle' },
+      { act: 'rowdel', label: rangeRows > 1 ? `${rangeRows} satırı sil` : 'Satırı sil', disabled: rows.length <= 1 },
+      { sep: true },
+      { act: 'coladd', label: 'Soluna sütun ekle' },
+      { act: 'coldel', label: rangeCols > 1 ? `${rangeCols} sütunu sil` : 'Sütunu sil', disabled: width <= 1 },
+    ]);
+  });
+
+  body.addEventListener('keydown', ev => {
+    if (ev.isComposing) return;
+    const td = ev.target.closest?.('td');
+    if (!td || td.classList.contains('n')) return;
+    const ctrl = ev.ctrlKey || ev.metaKey;
+    if (edit) {
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(); move(ev.shiftKey ? -1 : 1, 0, false, true); }
+      else if (ev.key === 'Tab') { ev.preventDefault(); commit(); tab(ev.shiftKey ? -1 : 1, true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); commit(true); }
+      return;
+    }
+    if (ctrl) {
+      const k = ev.key.toLowerCase();
+      const g0 = region();
+      const native = !getSelection().isCollapsed && String(getSelection()) && g0.r1 === g0.r2 && g0.k1 === g0.k2;
+      if (k === 'c' && native) return;      // fareyle seçilen metin: tarayıcı kopyalasın
+      if (k === 'v' && editable) {
+        // WebKit paste olayı göndermezse panodan oku
+        clearTimeout(pasteWait);
+        pasteWait = setTimeout(() => {
+          pasteWait = 0;
+          navigator.clipboard.readText().then(pasteGrid).catch(() => say('Pano okunamadı'));
+        }, 120);
+        return;
       }
-      next?.cells[k + 1]?.focus();
-    });
-  }
+      if (k === 'c' || k === 'x') {
+        ev.preventDefault();
+        const g = region();
+        copyText(selectionTsv(), `${g.r2 - g.r1 + 1}×${g.k2 - g.k1 + 1} kopyalandı`);
+        if (k === 'x') clearSelection();
+      } else if (k === 'a') {
+        ev.preventDefault();
+        anchor = { r: 0, k: 0 };
+        select(shown - 1, width - 1, true);
+      }
+      return;
+    }
+    const key = ev.key;
+    if (key === 'ArrowUp') { ev.preventDefault(); move(-1, 0, ev.shiftKey); }
+    else if (key === 'ArrowDown') { ev.preventDefault(); move(1, 0, ev.shiftKey); }
+    else if (key === 'ArrowLeft') { ev.preventDefault(); move(0, -1, ev.shiftKey); }
+    else if (key === 'ArrowRight') { ev.preventDefault(); move(0, 1, ev.shiftKey); }
+    else if (key === 'Home') { ev.preventDefault(); select(cur.r, 0, ev.shiftKey); }
+    else if (key === 'End') { ev.preventDefault(); select(cur.r, width - 1, ev.shiftKey); }
+    else if (key === 'Enter') { ev.preventDefault(); move(ev.shiftKey ? -1 : 1, 0); }
+    else if (key === 'Tab') { ev.preventDefault(); tab(ev.shiftKey ? -1 : 1); }
+    else if (key === 'F2') { ev.preventDefault(); editCell(); }
+    else if (key === 'Delete' || key === 'Backspace') { ev.preventDefault(); clearSelection(); }
+    else if (key === 'Escape') { ev.preventDefault(); select(cur.r, cur.k); }
+    else if (editable && key.length === 1 && !ev.altKey) { ev.preventDefault(); editCell(key); }
+  });
+
   sheets.forEach((s, i) => {
     const b = document.createElement('button');
     b.textContent = s.name;
-    b.onclick = () => show(i);
+    b.onclick = () => {
+      commit();
+      anchor = { r: 0, k: 0 };
+      cur.r = 0;
+      cur.k = 0;
+      render(i);
+    };
     tabs.append(b);
   });
   if (sheets.length > 1) surface.append(tabs);
   surface.append(body);
-  show(0);
+  render(0);
+  // Aynı dosya başka panelde boyanınca bu görünüm de güncellensin.
+  const onFills = ev => {
+    if (!body.isConnected) { document.removeEventListener('sheet-fills', onFills); return; }
+    if (ev.detail === fillKey()) paintFills();
+  };
+  document.addEventListener('sheet-fills', onFills);
+  // öbür panelde aynı dosya düzenlenince bu görünümü tazele (düzenleme sürerken bekle)
+  let refreshTimer = 0;
+  return {
+    toggleWrap() {
+      const wrapped = body.classList.toggle('wrap');
+      if (wrapped) wrappedSheets.add(key); else wrappedSheets.delete(key);
+      surface.scrollLeft = 0;
+      say(`Satır kaydırma ${wrapped ? 'açık' : 'kapalı'} · Alt+Z`);
+    },
+    refreshSoon() {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(function again() {
+        if (!body.isConnected) return;
+        if (edit) { refreshTimer = setTimeout(again, 400); return; }
+        render(si);
+      }, 250);
+    },
+  };
 }
 
+// ---------- csv / xlsx: sütun genişliği ----------
+// Başlık satırındaki hücre kenarından sürükleyerek sütun daraltılır/genişletilir.
+// İlk sürüklemede ölçülen genişlikler sabitlenir; çift tıklama otomatiğe döndürür.
+// Genişlikler oturum boyunca dosya+sayfa bazında hatırlanır.
+const colWidths = new Map();
+
+function enableColumnResize(table, key = '') {
+  if (!table || table.querySelector('colgroup')) return;
+  const head = table.rows[0];
+  if (!head || head.cells.length < 2) return;
+  const group = document.createElement('colgroup');
+  while (group.children.length < head.cells.length) group.append(document.createElement('col'));
+  table.prepend(group);
+
+  const remember = () => {
+    if (key) colWidths.set(key, [...group.children].map(col => parseFloat(col.style.width) || 0));
+  };
+  const apply = widths => {
+    let total = 0;
+    widths.forEach((w, k) => {
+      group.children[k].style.width = w + 'px';
+      total += w;
+    });
+    table.style.tableLayout = 'fixed';
+    table.style.width = total + 'px';
+    table.classList.add('fixed-cols');
+  };
+  const freeze = () => {
+    if (!table.classList.contains('fixed-cols')) apply([...head.cells].map(td => td.getBoundingClientRect().width));
+  };
+  const saved = key ? colWidths.get(key) : null;
+  if (saved && saved.length === head.cells.length) apply(saved);
+
+  [...head.cells].forEach((td, k) => {
+    if (k === 0) return;                     // satır numarası sütunu
+    const grip = document.createElement('span');
+    grip.className = 'col-grip';
+    grip.contentEditable = 'false';
+    grip.title = 'Sürükle: sütun genişliği · Çift tıkla: otomatik';
+    grip.addEventListener('pointerdown', ev => {
+      if (table.closest('.sheet-body.wrap')) return;
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      freeze();
+      const col = group.children[k];
+      const startX = ev.clientX;
+      const startW = parseFloat(col.style.width);
+      const startTotal = parseFloat(table.style.width) || table.offsetWidth;
+      const scale = table.getBoundingClientRect().width / (table.offsetWidth || 1) || 1;   // CSS zoom
+      grip.setPointerCapture(ev.pointerId);
+      document.body.classList.add('col-dragging');
+      const move = e => {
+        const w = Math.round(Math.max(40, startW + (e.clientX - startX) / scale));
+        col.style.width = w + 'px';
+        table.style.width = Math.round(startTotal + w - startW) + 'px';
+        remember();
+      };
+      const end = () => {
+        grip.removeEventListener('pointermove', move);
+        grip.removeEventListener('pointerup', end);
+        grip.removeEventListener('pointercancel', end);
+        document.body.classList.remove('col-dragging');
+      };
+      grip.addEventListener('pointermove', move);
+      grip.addEventListener('pointerup', end);
+      grip.addEventListener('pointercancel', end);
+    });
+    grip.addEventListener('dblclick', ev => {
+      ev.preventDefault();
+      for (const col of group.children) col.style.width = '';
+      table.style.tableLayout = '';
+      table.style.width = '';
+      table.classList.remove('fixed-cols');
+      if (key) colWidths.delete(key);
+    });
+    td.append(grip);
+  });
+}
+
+// Ayraç: ilk satırlarda tırnak dışında her satırda aynı sayıda geçen aday.
+// Eşitlikte ; > sekme > , (Türkçe Excel ";" kullanır, ondalıkta "," vardır).
 function csvSep(text) {
-  const first = text.slice(0, text.indexOf('\n') >>> 0);
-  const cnt = ch => first.split(ch).length;
-  return [';', '\t', ','].reduce((a, b) => (cnt(b) > cnt(a) ? b : a), ',');
+  const sample = text.slice(0, 65536);
+  let best = ',', bestScore = -1;
+  for (const sep of [';', '\t', ',']) {
+    const counts = [];
+    let n = 0, q = false;
+    for (let i = 0; i < sample.length && counts.length < 20; i++) {
+      const c = sample[i];
+      if (c === '"') q = !q;
+      else if (!q && c === sep) n++;
+      else if (!q && (c === '\n' || c === '\r')) {
+        if (c === '\r' && sample[i + 1] === '\n') i++;
+        counts.push(n); n = 0;
+      }
+    }
+    if (n || !counts.length) counts.push(n);
+    const first = counts[0];
+    if (!first) continue;
+    const same = counts.filter(x => x === first).length / counts.length;
+    const score = same * 1000 + Math.min(first, 999);
+    if (score > bestScore) { best = sep; bestScore = score; }
+  }
+  return best;
 }
 const csvCell = (v, sep) => (v.includes(sep) || /["\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
 
+// RFC 4180'e yakın: tırnak yalnız alanın başında açılır (12" boru gibi değerler bozulmaz),
+// CRLF / LF / yalnız CR satır sonları. raws: her kaydın dosyadaki özgün metni.
 function parseCsv(text, sep = csvSep(text)) {
-  const rows = [];
-  let row = [], cell = '', q = false;
+  const rows = [], raws = [];
+  let row = [], cell = '', q = false, start = true, rec = 0;
+  const endRow = (i, skip) => {
+    row.push(cell); rows.push(row); raws.push(text.slice(rec, i));
+    row = []; cell = ''; start = true; rec = i + skip;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (q) {
       if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
       else cell += c;
-    } else if (c === '"') q = true;
-    else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
-    else cell += c;
+    } else if (c === '"' && start) { q = true; start = false; }
+    else if (c === sep) { row.push(cell); cell = ''; start = true; }
+    else if (c === '\n') endRow(i, 1);
+    else if (c === '\r') { const crlf = text[i + 1] === '\n'; endRow(i, crlf ? 2 : 1); if (crlf) i++; }
+    else { cell += c; start = false; }
   }
-  if (cell || row.length) { row.push(cell); rows.push(row); }
-  return rows;
+  if (text.length) endRow(text.length, 0);   // son kayıt (boş satır da olabilir)
+  return { rows, raws };
+}
+
+// CSV belgesi: satırlar + dosyanın biçimi (ayraç, satır sonu, BOM, sondaki boş satır).
+const csvRaw = new WeakMap();      // satır dizisi → [özgün metin, özgün değerler]
+function csvDoc(text) {
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = text.slice(bom.length);
+  const sep = csvSep(body);
+  const eol = body.includes('\r\n') ? '\r\n' : body.includes('\n') ? '\n' : body.includes('\r') ? '\r' : '\n';
+  const tail = /(\r\n|\n|\r)$/.test(body) ? eol : '';
+  const { rows, raws } = parseCsv(tail ? body.slice(0, -eol.length) : body, sep);
+  rows.forEach((r, i) => csvRaw.set(r, [raws[i], [...r]]));
+  if (!rows.length) rows.push(['']);
+  return { rows, sep, eol, tail, bom, text };
+}
+function csvText({ rows, sep, eol, tail, bom }) {
+  return bom + rows.map(r => {
+    const o = csvRaw.get(r);
+    if (o && o[1].length === r.length && o[1].every((v, i) => v === r[i])) return o[0];
+    return r.map(v => csvCell(v, sep)).join(sep);
+  }).join(eol) + tail;
 }
 
 // ---------- sürükle-bırak ----------
@@ -1586,18 +2561,22 @@ T.webview.getCurrentWebview().onDragDropEvent(async ev => {
     const editor = note?.kind === 'md' && note.editing ? note.ed : null;
     const dir = targetDir();
     let last = null;
+    const failed = [];
     for (const src of p.paths) {
-      if (editor && ext(src) !== 'csv') {
-        const abs = await invoke('import_file', { src, dir: dirname(note.path) + '/ekler' });
-        if (note.ed === editor) insert(editor, mdLink(abs, note.path) + '\n');
-      } else {
-        last = await invoke('import_file', { src, dir });
-      }
+      try {
+        if (editor && ext(src) !== 'csv') {
+          const abs = await invoke('import_file', { src, dir: dirname(note.path) + '/ekler' });
+          if (note.ed === editor) insert(editor, mdLink(abs, note.path) + '\n');
+        } else {
+          last = await invoke('import_file', { src, dir });
+        }
+      } catch (e) { failed.push(String(e)); }
     }
     await loadTree();
     if (note?.ed === editor) editor?.refresh();
     if (last && (!ext(last) || KIND[ext(last)])) await openFile(last);
-    else if (last) say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
+    else if (last && !failed.length) say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
+    if (failed.length) say(failed.join(' · '), 0);   // dosya açılınca silinmesin diye en sonda
   } catch (e) { say(String(e), 0); }
 });
 
@@ -1607,7 +2586,11 @@ const findEl = $('#find'), qEl = $('#q'), qnEl = $('#qn');
 let hits = [];      // [{ el }] — el: işaretlenen <mark> ya da pdf kutusu
 let hitIdx = -1;
 let curEl = null;
-const low = s => s.toLocaleLowerCase('tr');
+const low = s => {
+  let l = s.toLocaleLowerCase('tr');
+  if (l.length !== s.length) l = Array.from(s, ch => { const x = ch.toLocaleLowerCase('tr'); return x.length === ch.length ? x : ch; }).join('');
+  return l.replace(/ı/g, 'i');
+};
 
 function openFind() {
   if (!focusedNote()) return;
@@ -1711,7 +2694,7 @@ function markDom(rootEl, q) {
   if (!rootEl) return [];
   const doc = rootEl.ownerDocument;
   const w = doc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, {
-    acceptNode: n => n.parentElement?.closest('script,style,textarea,.tabs')
+    acceptNode: n => n.parentElement?.closest('script,style,textarea,.tabs,td.n,.more,.col-grip')
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
   });
   const nodes = [];
@@ -1783,34 +2766,37 @@ $('#qx').onclick = closeFind;
 
 // ---------- yakınlaştırma (Ctrl+tekerlek, Ctrl+ +/-/0) ----------
 let zoom = +store.get('zoom') || 1;
-let zoomTimer = 0;
 
 let zoomFrame = 0;
 let saveZoomTimer;
 function applyZoom() {
-  if (current?.kind === 'pdf') {
-    if (!current.sizes) return;
-    clearTimeout(zoomTimer);
-    const c = current;
-    zoomTimer = setTimeout(() => {          // tekerlek dönerken her adımda yeniden çizme
-      if (current !== c) return;
-      const ratio = view.scrollTop / Math.max(1, view.scrollHeight);
-      hits = [];
-      layoutPdf();
-      view.scrollTop = ratio * view.scrollHeight;
-      refind(true);
-    }, 120);
-  } else zoomStyle(current?.kind);
-  current?.ed?.refresh();
-  if (second) {
-    zoomStyle(second.kind, secondView);
-    if (second.pdf && second.sizes) layoutPdf(second, secondView);
-    second.ed?.refresh();
+  if (!current) zoomStyle(undefined);
+  for (const [note, surface] of [[current, view], [second, secondView]]) {
+    if (!note) continue;
+    zoomStyle(note.kind, surface);
+    if (note.kind === 'pdf') relayoutPdfSoon(note, surface);
+    note.ed?.refresh();
   }
+}
+
+// tekerlek dönerken her adımda yeniden çizme; kaydırma oranı ve arama korunur
+function relayoutPdfSoon(note, surface) {
+  if (!note.sizes) return;                 // yükleniyor: yerleşince güncel yakınlığı kullanır
+  clearTimeout(note.zoomTimer);
+  note.zoomTimer = setTimeout(() => {
+    if (note !== current && note !== second) return;
+    const ratio = surface.scrollTop / Math.max(1, surface.scrollHeight);
+    const mine = note === focusedNote();
+    if (mine) clearHits();
+    layoutPdf(note, surface);
+    surface.scrollTop = ratio * surface.scrollHeight;
+    if (mine) refind(true);
+  }, 120);
 }
 
 // md/txt: yazı boyutu (--z) ile büyür, imleç/tıklama doğru kalır; pdf kendi çizer; diğerleri CSS zoom
 function zoomStyle(kind, surface = view) {
+  surface.classList.toggle('table-wrap', wrappedSheets.has((surface === secondView ? second : current)?.path));
   // Metni tam pikselde tut: 16px * 1,1 = 17,6px gibi kesirli boyutları
   // WebKit bulanık çiziyor. 17,6 → 18px.
   const textPx = Math.max(10, Math.round(16 * zoom));
@@ -1842,7 +2828,7 @@ const gsEl = $('#gsearch'), gqEl = $('#gq'), ginfoEl = $('#ginfo'), gresEl = $('
 let gsSeq = 0, gsTimer = 0;
 
 function openGlobalSearch() {
-  document.body.classList.remove('noside');
+  setSideCollapsed(false);
   document.body.classList.add('gsearch');
   gsEl.hidden = false;
   const ta = edOf();
@@ -1912,18 +2898,27 @@ async function runGlobalSearch() {
 async function openGlobalHit(path, line) {
   const raw = gqEl.value.trim();
   await openFile(path);
-  if (focusedNote()?.path !== path) return;
+  const note = focusedNote();
+  if (note?.path !== path) return;
+  clearTimeout(refindTimer);              // dosya açılınca kurulan aramayı biz yapıyoruz
+  // önizlemedeki notta satıra gidebilmek için düzenleyiciye geç
+  if (line && note.kind === 'md' && !note.editing && note.text != null) await toggleMode(note, focusedView());
+  clearTimeout(refindTimer);
   qEl.value = raw;
   findEl.hidden = false;
   await runFind();
+  if (!line || !hits.length) return;
   const ta = edOf();
-  if (ta && line && hits.length) {
+  let k = -1;
+  if (ta) {
     let off = 0, n = 1;
     const v = ta.value;
-    while (n < line) { const k = v.indexOf('\n', off); if (k < 0) break; off = k + 1; n++; }
-    const k = hits.findIndex(h => h.range[1] > off);
-    if (k >= 0) { hitIdx = k; showHit(true); }
+    while (n < line) { const j = v.indexOf('\n', off); if (j < 0) break; off = j + 1; n++; }
+    k = hits.findIndex(h => h.range[1] > off);
+  } else if (note.kind === 'csv') {
+    k = hits.findIndex(h => (h.el.closest('tr')?.rowIndex ?? -1) >= line - 1);
   }
+  if (k >= 0) { hitIdx = k; showHit(true); }
 }
 
 gqEl.addEventListener('input', () => {
@@ -1964,6 +2959,38 @@ addEventListener('beforeinput', ev => {
   if (ev.inputType === 'insertFromPaste' && Date.now() - middleAt < 500) ev.preventDefault();
 }, true);
 
+// ---------- kenar çubuğunu daralt / aç ----------
+const collapseSideEl = $('#collapse-side'), openSideEl = $('#open-side');
+function setSideCollapsed(collapsed) {
+  document.body.classList.toggle('noside', Boolean(collapsed));
+  store.set('sideCollapsed', collapsed ? '1' : '0');
+  edOf()?.refresh();
+}
+collapseSideEl.onclick = () => setSideCollapsed(true);
+openSideEl.onclick = () => setSideCollapsed(false);
+setSideCollapsed(store.get('sideCollapsed') === '1');
+
+// Alt+Z: CSV, çalışma sayfaları ve not içindeki tablolar.
+document.addEventListener('keydown', ev => {
+  if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.isComposing
+      || !(ev.code === 'KeyZ' || ev.key.toLowerCase() === 'z')) return;
+  const surface = focusedView();
+  const note = focusedNote();
+  if (!note || !surface.querySelector('table')) return;
+  if (ev.target.closest?.('input, textarea, [contenteditable]') && !surface.contains(ev.target)) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (ev.repeat) return;
+  if (note.sheetView) note.sheetView.toggleWrap();
+  else {
+    const wrapped = surface.classList.toggle('table-wrap');
+    if (wrapped) wrappedSheets.add(note.path); else wrappedSheets.delete(note.path);
+    surface.scrollLeft = 0;
+    note.ed?.refresh();
+    say(`Satır kaydırma ${wrapped ? 'açık' : 'kapalı'} · Alt+Z`);
+  }
+}, true);
+
 // ---------- kısayollar ----------
 document.addEventListener('keydown', ev => {
   const mod = ev.ctrlKey || ev.metaKey;
@@ -1971,13 +2998,16 @@ document.addEventListener('keydown', ev => {
   const typing = ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT' || ev.target.isContentEditable;
   if (mod && ev.shiftKey && k === 'f') { ev.preventDefault(); openGlobalSearch(); }
   else if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
-  else if (ev.key === 'Escape' && !findEl.hidden) closeFind();
-  else if (mod && k === 'n') { ev.preventDefault(); newNote(); }
+  else if (ev.key === 'Escape' && !fmtEl.hidden) hideFmt();
+  else if (ev.key === 'Escape' && !findEl.hidden && !ev.defaultPrevented) closeFind();
+  else if (mod && k === 'n') { ev.preventDefault(); newNote().catch(e => say(String(e), 0)); }
   else if (mod && k === 'e') { ev.preventDefault(); toggleMode(); }
-  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); document.body.classList.remove('noside'); filterEl.focus(); filterEl.select(); }
-  else if (mod && ev.key === '\\') { ev.preventDefault(); document.body.classList.toggle('noside'); }
+  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); filterEl.focus(); filterEl.select(); }
+  else if (mod && ev.key === '\\') { ev.preventDefault(); setSideCollapsed(!document.body.classList.contains('noside')); }
   else if (mod && k === 's') { ev.preventDefault(); flush(); }
-  else if (mod && k === 'z' && !ev.shiftKey && !typing && !ev.target.isContentEditable && !ev.target.closest?.('.cm-editor')) { ev.preventDefault(); undoTrash(); }
+  else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); copyEntry(); }
+  else if (mod && k === 'v' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); pasteEntry(); }
+  else if (mod && k === 'z' && !ev.shiftKey && !typing && !ev.target.isContentEditable && !ev.target.closest?.('.cm-editor') && !ev.target.closest?.('.sheet-body')) { ev.preventDefault(); undoTrash(true); }
   else if (mod && k === 'w') { ev.preventDefault(); if (focusSecond) closeSecondTab(secondActive); else closeTab(active); }
   else if (mod && (k === '+' || k === '=')) { ev.preventDefault(); setZoom(zoom * 1.1); }
   else if (mod && k === '-') { ev.preventDefault(); setZoom(zoom / 1.1); }
@@ -1988,20 +3018,32 @@ document.addEventListener('keydown', ev => {
     if (focusSecond && secondTabs.length > 1) activateSecond((secondActive + direction + secondTabs.length) % secondTabs.length);
     else if (!focusSecond) cycleTab(direction);
   }
-  else if (ev.key === 'Escape' && !fmtEl.hidden) hideFmt();
-  else if (!typing && ev.key === 'F2') renameSelected();
-  else if (!typing && ev.key === 'Delete') trashSelected();
+  else if (!typing && !ev.defaultPrevented && ev.key === 'F2') renameSelected();
+  else if (!typing && !ev.defaultPrevented && ev.key === 'Delete') trashSelected();
 });
 
 window.addEventListener('blur', flush);
-T.window.getCurrentWindow().onCloseRequested(async () => { await flush(); });
+T.window.getCurrentWindow().onCloseRequested(async ev => {
+  await flush();
+  for (const [path, text] of [...failedSaves]) {
+    try { await invoke('write_text', { path, content: text.toString() }); failedSaves.delete(path); } catch {}
+  }
+  if (!failedSaves.size) return;
+  const names = [...failedSaves.keys()].map(p => `<b>${esc(base(p))}</b>`).join(', ');
+  const quit = await confirmBox(`${names} kaydedilemedi. Değişiklikler kaybolacak; yine de kapatılsın mı?`, 'Kapat');
+  if (!quit) ev.preventDefault();
+});
 
 // ---------- başlangıç ----------
 (async () => {
   const saved = JSON.parse(store.get('tabs') || '{"paths":[],"active":0}');
   if (!root) root = await invoke('default_vault');
   try { await setRoot(root); }
-  catch { await setRoot(await invoke('default_vault')); }
+  catch (e) {
+    const missing = root;
+    await setRoot(await invoke('default_vault'));
+    say(`Not klasörü açılamadı (${missing}); varsayılan klasöre dönüldü. ${e}`, 8000);
+  }
   const all = new Set(flat());
   const was = saved.paths[saved.active];
   tabs = saved.paths.filter(p => all.has(p)).map(path => ({ path }));

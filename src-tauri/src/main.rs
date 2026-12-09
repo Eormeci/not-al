@@ -5,8 +5,10 @@ use quick_xml::Reader;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tauri::{ipc::Response, Manager};
 use zip::ZipArchive;
 
@@ -25,12 +27,13 @@ const EXTS: &[&str] = &[
 const MAX_ROWS: usize = 5000;
 
 const WELCOME: &str = "# Hoş geldin\n\nYeni notlar varsayılan olarak `.txt` dosyasıdır. Markdown notu için dosya adını `.md` ile bitir.\n\n\
-- **Ctrl+N** yeni not, **Ctrl+E** düzenle / önizle, **Ctrl+P** dosya ara, **Ctrl+F** metin ara, **Ctrl+\\\\** kenar çubuğu\n\
-- Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+H** başlık, ya da üstteki çubuk\n\
+- **Ctrl+N** yeni not, **Ctrl+E** düzenle / önizle, **Ctrl+P** dosya ara, **Ctrl+\\\\** kenar çubuğu\n\
+- **Ctrl+F** bu notta ara, **Ctrl+Shift+F** tüm notlarda ara\n\
+- Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+H** başlık; diğer biçimler ve ekranı bölme sağ tık menüsünde\n\
 - Resmi yapıştır (Ctrl+V) ya da sürükle-bırak → `ekler/` klasörüne kaydedilir\n\
 - PDF, Word, Excel, CSV, HTML, TXT dosyalarını pencereye sürükle → klasöre kopyalanır ve açılır\n\
 - `[[Başka not]]` yazarak notlar arası bağlantı kur\n\
-- Seçili dosyada **F2** yeniden adlandır, **Delete** sil (`.cop` klasörüne taşınır)\n";
+- Seçili dosyada **F2** yeniden adlandır, **Delete** sil (`.cop` klasörüne taşınır, **Ctrl+Z** geri alır)\n";
 
 #[derive(Serialize)]
 struct Entry {
@@ -41,28 +44,50 @@ struct Entry {
 }
 
 fn walk(dir: &Path) -> Vec<Entry> {
-    walk_n(dir, 0)
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(c) = fs::canonicalize(dir) {
+        seen.insert(c);
+    }
+    let mut budget = 50_000usize;
+    walk_n(dir, 0, &mut seen, &mut budget)
 }
 
-fn walk_n(dir: &Path, depth: u8) -> Vec<Entry> {
+// Sembolik bağlı klasörler de izlenir (kasaya bağlanmış klasörler), ama her gerçek
+// klasöre bir kez girilir: üst klasöre bağ döngü yapmaz, aynı klasör iki kez dökülmez.
+// `budget` toplam öğe sınırı: `/`'a bağ gibi durumlarda tüm diski taramaz.
+fn walk_n(dir: &Path, depth: u8, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize) -> Vec<Entry> {
     let mut v = Vec::new();
-    if depth > 16 {
-        return v; // symlink döngülerine karşı
+    if depth > 32 {
+        return v; // aşırı derin ağaçlara karşı
     }
     let Ok(rd) = fs::read_dir(dir) else { return v };
     for ent in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
         let name = ent.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
         let path = ent.path();
-        // fs::metadata symlink'i takip eder; symlink'lenmiş klasörler de görünür
-        let Ok(metadata) = fs::metadata(&path) else { continue };
-        if metadata.is_dir() {
-            v.push(Entry { children: walk_n(&path, depth + 1), name, path: s(&path), dir: true });
-        } else if metadata.is_file() {
+        let Ok(ft) = ent.file_type() else { continue };
+        let (is_dir, is_file) = if ft.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(m) => (m.is_dir(), m.is_file()),
+                Err(_) => (false, false), // kırık bağ
+            }
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+        if is_dir {
+            *budget -= 1;
+            let fresh = fs::canonicalize(&path).map(|c| seen.insert(c)).unwrap_or(false);
+            let children = if fresh { walk_n(&path, depth + 1, seen, budget) } else { vec![] };
+            v.push(Entry { children, name, path: s(&path), dir: true });
+        } else if is_file {
             let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
             if ext.is_empty() || EXTS.contains(&ext.as_str()) {
+                *budget -= 1;
                 v.push(Entry { name, path: s(&path), dir: false, children: vec![] });
             }
         }
@@ -71,8 +96,110 @@ fn walk_n(dir: &Path, depth: u8) -> Vec<Entry> {
     v
 }
 
-fn clean(name: &str) -> String {
-    name.trim().replace(['/', '\0'], "-")
+fn clean(name: &str) -> R<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Ad boş olamaz".into());
+    }
+    if name.starts_with('.') {
+        return Err("Ad nokta ile başlayamaz".into());
+    }
+    Ok(name.replace(['/', '\0'], "-"))
+}
+
+// ---------- kodlama / satır sonu kaydı ----------
+// read_text dosyanın kodlamasını ve satır sonunu kaydeder, write_text aynı biçimde geri yazar.
+// Hiç okunmamış dosyalar (yeni notlar) UTF-8 / LF.
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct FileFmt {
+    cp1254: bool,
+    crlf: bool,
+}
+
+fn formats() -> MutexGuard<'static, HashMap<PathBuf, FileFmt>> {
+    static M: LazyLock<Mutex<HashMap<PathBuf, FileFmt>>> = LazyLock::new(Default::default);
+    M.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Yeniden adlandırma / taşıma sonrası kaydı günceller; klasörse altındaki tüm yollar da taşınır.
+fn formats_move(from: &Path, to: &Path) {
+    let mut m = formats();
+    let keys: Vec<PathBuf> = m.keys().filter(|k| k.starts_with(from)).cloned().collect();
+    for k in keys {
+        let Some(v) = m.remove(&k) else { continue };
+        let rel = k.strip_prefix(from).unwrap_or(Path::new(""));
+        let nk = if rel.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rel) };
+        m.insert(nk, v);
+    }
+}
+
+/// UTF-8 değilse Windows-1254 (Türkçe) olarak çözer; ikinci değer: 1254 mü.
+fn decode(bytes: Vec<u8>) -> (String, bool) {
+    match String::from_utf8(bytes) {
+        Ok(t) => (t, false),
+        Err(err) => (encoding_rs::WINDOWS_1254.decode_without_bom_handling(err.as_bytes()).0.into_owned(), true),
+    }
+}
+
+/// Uygulamanın kendi kaydettiği dosyalar: izleyici bunların ad değişikliği olaylarını yok sayar.
+fn recent_saves() -> MutexGuard<'static, HashMap<PathBuf, Instant>> {
+    static M: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+    M.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+const TMP_SUFFIX: &str = ".not-al-tmp";
+
+/// Aynı klasörde geçici dosyaya yazar, fsync eder, sonra hedefin üzerine taşır.
+/// Disk dolarsa ya da yazma yarıda kalırsa eski dosya bozulmadan kalır.
+fn atomic_write(path: &Path, data: &[u8]) -> R<()> {
+    // Sembolik bağsa bağın kendisini değil, gösterdiği dosyayı güncelle.
+    let old = fs::metadata(path).ok();
+    let real = if old.is_some() { fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
+    let dir = real.parent().ok_or("geçersiz yol")?;
+    let name = real.file_name().ok_or("geçersiz yol")?.to_string_lossy();
+    let tmp = dir.join(format!(".{name}{TMP_SUFFIX}"));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        if let Some(m) = &old {
+            f.set_permissions(m.permissions())?;
+        }
+        f.sync_all()?;
+        drop(f);
+        if old.is_some() {
+            let mut r = recent_saves();
+            r.retain(|_, t| t.elapsed() < Duration::from_secs(10));
+            r.insert(real.clone(), Instant::now());
+        }
+        fs::rename(&tmp, &real)
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e(err));
+    }
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Hedef varsa üzerine yazmayan taşıma. RENAME_NOREPLACE desteklemeyen dosya
+/// sistemlerinde (NFS, sshfs, ntfs-3g…) varlık kontrolü + düz rename.
+fn rename_noreplace(from: &Path, to: &Path, exists_msg: &str) -> R<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(exists_msg.into()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(exists_msg.into());
+            }
+            fs::rename(from, to).map_err(e)
+        }
+        Err(err) => Err(e(err)),
+    }
 }
 
 fn unique(dir: &Path, name: &str) -> PathBuf {
@@ -107,18 +234,54 @@ async fn default_vault(app: tauri::AppHandle) -> R<String> {
 }
 
 #[tauri::command]
-async fn list_tree(root: String) -> Vec<Entry> {
-    walk(Path::new(&root))
+async fn list_tree(root: String) -> R<Vec<Entry>> {
+    let p = Path::new(&root);
+    match fs::metadata(p) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(format!("Not klasörü bir klasör değil: {root}")),
+        Err(err) => return Err(format!("Not klasörü açılamadı: {root} ({err})")),
+    }
+    fs::read_dir(p).map_err(|err| format!("Not klasörü okunamadı: {root} ({err})"))?;
+    Ok(walk(p))
 }
 
 #[tauri::command]
 async fn read_text(path: String) -> R<String> {
-    Ok(String::from_utf8_lossy(&fs::read(&path).map_err(e)?).into_owned())
+    let (text, cp1254) = decode(fs::read(&path).map_err(e)?);
+    let crlf = text.contains("\r\n") && text.matches('\n').count() == text.matches("\r\n").count();
+    let f = FileFmt { cp1254, crlf };
+    let mut m = formats();
+    if f == FileFmt::default() {
+        m.remove(Path::new(&path));
+    } else {
+        m.insert(PathBuf::from(&path), f);
+    }
+    Ok(text)
 }
 
 #[tauri::command]
 async fn write_text(path: String, content: String) -> R<()> {
-    fs::write(&path, content).map_err(e)
+    let f = formats().get(Path::new(&path)).copied().unwrap_or_default();
+    // CSV yolu \r\n'yi kendisi yazar; içinde \r olan içerik olduğu gibi kalır.
+    let content = if f.crlf && !content.contains('\r') { content.replace('\n', "\r\n") } else { content };
+    let bytes = if f.cp1254 {
+        let (b, _, lossy) = encoding_rs::WINDOWS_1254.encode(&content);
+        if lossy {
+            let mut bad: Vec<char> = Vec::new();
+            for c in content.chars() {
+                let mut buf = [0u8; 4];
+                if !bad.contains(&c) && bad.len() < 8 && encoding_rs::WINDOWS_1254.encode(c.encode_utf8(&mut buf)).2 {
+                    bad.push(c);
+                }
+            }
+            let list: String = bad.iter().map(|c| format!(" {c}")).collect();
+            return Err(format!("Bu karakterler Windows-1254 kodlamasında yok:{list}; dosya kaydedilmedi"));
+        }
+        b.into_owned()
+    } else {
+        content.into_bytes()
+    };
+    atomic_write(Path::new(&path), &bytes)
 }
 
 #[tauri::command]
@@ -128,16 +291,14 @@ async fn read_bytes(path: String) -> R<Response> {
 
 #[tauri::command]
 async fn create_note(dir: String, name: String) -> R<String> {
-    let mut name = clean(&name);
-    if name.is_empty() {
-        name = "Adsız".into();
-    }
-    let has_ext = Path::new(&name)
-        .extension()
-        .map(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
-        .unwrap_or(false);
-    if !has_ext {
-        name.push_str(".txt");
+    let mut name = if name.trim().is_empty() { "Adsız".to_string() } else { clean(&name)? };
+    let ext = Path::new(&name).extension().map(|x| x.to_string_lossy().to_lowercase());
+    match ext.as_deref() {
+        Some("md" | "markdown" | "txt") => {}
+        // "rapor.pdf" gibi metin dışı bilinen uzantı → boş PDF değil, "rapor.pdf.md" notu
+        Some(x) if EXTS.contains(&x) => name.push_str(".md"),
+        // uzantısız ya da "Toplantı 05.12" gibi: varsayılan .txt
+        _ => name.push_str(".txt"),
     }
     let p = unique(Path::new(&dir), &name);
     fs::write(&p, "").map_err(e)?;
@@ -146,31 +307,44 @@ async fn create_note(dir: String, name: String) -> R<String> {
 
 #[tauri::command]
 async fn create_dir(dir: String, name: String) -> R<String> {
-    let p = unique(Path::new(&dir), &clean(&name));
+    let p = unique(Path::new(&dir), &clean(&name)?);
     fs::create_dir_all(&p).map_err(e)?;
     Ok(s(&p))
 }
 
 #[tauri::command]
 async fn rename(path: String, name: String) -> R<String> {
+    const EXISTS: &str = "Bu adla bir dosya zaten var";
     let old = Path::new(&path);
-    let new = old.parent().ok_or("geçersiz yol")?.join(clean(&name));
-    if new.exists() {
-        return Err("Bu adla bir dosya zaten var".into());
+    let parent = old.parent().ok_or("geçersiz yol")?;
+    let new = parent.join(clean(&name)?);
+    if new == old {
+        return Ok(path);
     }
-    fs::rename(old, &new).map_err(e)?;
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if lower(old) == lower(&new) {
+        // Yalnız harf büyüklüğü değişiyor: büyük/küçük harf duyarsız dosya sistemlerinde (vfat)
+        // hedef "var" görünür; ara bir adla iki adımda yeniden adlandır.
+        let tmp = unique(parent, &format!(".{}.not-al-ad", lower(old).unwrap_or_default()));
+        rename_noreplace(old, &tmp, EXISTS)?;
+        if let Err(err) = rename_noreplace(&tmp, &new, EXISTS) {
+            let _ = fs::rename(&tmp, old);
+            return Err(err);
+        }
+    } else {
+        rename_noreplace(old, &new, EXISTS)?;
+    }
+    formats_move(old, &new);
     Ok(s(&new))
 }
 
 #[tauri::command]
 async fn move_entry(root: String, path: String, dir: String) -> R<String> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-
     let source = Path::new(&path);
     let target_dir = Path::new(&dir);
     let root = Path::new(&root);
-    // Ağaç sembolik bağlantıları takip eder. Kasa üyeliği görünür yol üzerinden,
-    // kendi içine taşıma kontrolü ise gerçek yol üzerinden yapılır.
+    // Kasa üyeliği görünür yol üzerinden, kendi içine taşıma kontrolü ise
+    // gerçek yol üzerinden yapılır (kasa kökü sembolik bağ olabilir).
     let in_tree = |candidate: &Path| {
         candidate.strip_prefix(root).is_ok_and(|relative| {
             relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
@@ -190,14 +364,59 @@ async fn move_entry(root: String, path: String, dir: String) -> R<String> {
     }
     let name = source.file_name().ok_or("Geçersiz kaynak")?;
     let destination = target_dir.join(name);
-    renameat_with(CWD, source, CWD, &destination, RenameFlags::NOREPLACE).map_err(|err| {
-        if err == rustix::io::Errno::EXIST {
-            "Hedefte aynı adlı bir öğe var".into()
-        } else {
-            e(err)
-        }
-    })?;
+    rename_noreplace(source, &destination, "Hedefte aynı adlı bir öğe var")?;
+    formats_move(source, &destination);
     Ok(s(&destination))
+}
+
+/// Bir dosya / klasörü `dir` içine çoğaltır (kopyasını oluşturur), yeni yolu döner.
+#[tauri::command]
+async fn copy_entry(root: String, path: String, dir: String) -> R<String> {
+    let source = Path::new(&path);
+    let target_dir = Path::new(&dir);
+    let root = Path::new(&root);
+    let in_tree = |candidate: &Path| {
+        candidate.strip_prefix(root).is_ok_and(|relative| {
+            relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+    };
+    if source == root || !in_tree(source) || !in_tree(target_dir) {
+        return Err("Öğeler yalnızca not klasörü içinde kopyalanabilir".into());
+    }
+    let source_real = fs::canonicalize(source).map_err(e)?;
+    let target_real = fs::canonicalize(target_dir).map_err(e)?;
+    if target_real.starts_with(&source_real) {
+        return Err("Klasör kendi içine kopyalanamaz".into());
+    }
+    fs::create_dir_all(target_dir).map_err(e)?;
+    let name = source.file_name().ok_or("Geçersiz kaynak")?.to_string_lossy().into_owned();
+    let destination = unique(target_dir, &name);
+    let mut seen = std::collections::HashSet::new();
+    copy_tree(source, &destination, &mut seen)?;
+    Ok(s(&destination))
+}
+
+/// Klasörü içindekilerle birlikte kopyalar. Gizli dosyalar (.cop, geçici dosyalar)
+/// atlanır; sembolik bağ aynı gerçek klasöre ikinci kez girmez (döngü olmaz).
+fn copy_tree(src: &Path, dst: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> R<()> {
+    let meta = fs::metadata(src).map_err(e)?;
+    if meta.is_dir() {
+        let real = fs::canonicalize(src).map_err(e)?;
+        if !seen.insert(real) {
+            return Ok(());
+        }
+        fs::create_dir_all(dst).map_err(e)?;
+        for ent in fs::read_dir(src).map_err(e)?.flatten() {
+            let name = ent.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            copy_tree(&ent.path(), &dst.join(&name), seen)?;
+        }
+    } else {
+        fs::copy(src, dst).map_err(e)?;
+    }
+    Ok(())
 }
 
 /// Silmek yerine kasadaki gizli `.cop` klasörüne taşır.
@@ -208,6 +427,7 @@ async fn trash(root: String, path: String) -> R<String> {
     let name = Path::new(&path).file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
     let to = unique(&bin, &name);
     fs::rename(&path, &to).map_err(e)?;
+    formats_move(Path::new(&path), &to);
     Ok(s(&to))
 }
 
@@ -216,10 +436,14 @@ async fn trash(root: String, path: String) -> R<String> {
 async fn restore(from: String, to: String) -> R<String> {
     let to = Path::new(&to);
     let dir = to.parent().ok_or("geçersiz yol")?;
-    fs::create_dir_all(dir).map_err(e)?;
     let name = to.file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
+    if fs::symlink_metadata(&from).is_err() {
+        return Err(format!("Geri alınamadı: “{name}” çöpte (.cop) bulunamadı"));
+    }
+    fs::create_dir_all(dir).map_err(|err| format!("Geri alınamadı: {} klasörü oluşturulamadı ({err})", s(dir)))?;
     let dest = unique(dir, &name);
-    fs::rename(&from, &dest).map_err(e)?;
+    fs::rename(&from, &dest).map_err(|err| format!("Geri alınamadı: “{name}” ({err})"))?;
+    formats_move(Path::new(&from), &dest);
     Ok(s(&dest))
 }
 
@@ -227,8 +451,11 @@ async fn restore(from: String, to: String) -> R<String> {
 #[tauri::command]
 async fn import_file(src: String, dir: String) -> R<String> {
     let d = Path::new(&dir);
-    fs::create_dir_all(d).map_err(e)?;
     let name = Path::new(&src).file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
+    if fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("Klasörler içe aktarılamaz: {name}"));
+    }
+    fs::create_dir_all(d).map_err(e)?;
     let dst = unique(d, &name);
     fs::copy(&src, &dst).map_err(e)?;
     Ok(s(&dst))
@@ -239,7 +466,7 @@ async fn import_file(src: String, dir: String) -> R<String> {
 async fn save_attachment(dir: String, name: String, data: String) -> R<String> {
     let d = Path::new(&dir).join("ekler");
     fs::create_dir_all(&d).map_err(e)?;
-    let p = unique(&d, &clean(&name));
+    let p = unique(&d, &clean(&name)?);
     fs::write(&p, B64.decode(data.as_bytes()).map_err(e)?).map_err(e)?;
     Ok(s(&p))
 }
@@ -259,6 +486,13 @@ async fn render_md(src: String) -> String {
     out
 }
 
+/// ATX başlık mı: 1–6 '#' ardından boşluk/sekme ya da satır sonu ("#etiket" başlık değil).
+fn is_atx(text: &str) -> bool {
+    let t = text.trim_start_matches(' ');
+    let n = t.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&n) && matches!(t.as_bytes().get(n), None | Some(b' ' | b'\t' | b'\n' | b'\r'))
+}
+
 // Alt satırı "---" / "===" olan paragraf başlığa dönmesin (editördeki gibi):
 // setext başlık paragraf olarak kalır, "---" yatay çizgi olur.
 fn no_setext<'a>(
@@ -272,9 +506,17 @@ fn no_setext<'a>(
         match ev {
             Event::Start(Tag::Heading { .. }) => {
                 let text = &src[range.clone()];
-                let is = !text.trim_start().starts_with('#');
+                let is = !is_atx(text);
                 if is {
-                    under = text.trim_end().rsplit('\n').next().unwrap_or("").trim().to_string();
+                    // alt çizgi satırı; alıntı / liste içindeyse baştaki "> " önekleri atılır
+                    under = text
+                        .trim_end()
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches([' ', '\t', '>'])
+                        .trim()
+                        .to_string();
                 }
                 setext.push(is);
                 if is { vec![Event::Start(Tag::Paragraph)] } else { vec![ev] }
@@ -312,6 +554,17 @@ async fn watch_vault(app: tauri::AppHandle, root: String) -> R<()> {
             ev.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any
         );
+        // write_text'in atomik kaydı (geçici dosya → hedef) ağaç değişikliği değil
+        let own_save = matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))) && {
+            let recent = recent_saves();
+            ev.paths.iter().all(|p| {
+                p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(TMP_SUFFIX))
+                    || recent.get(p).is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            })
+        };
+        if own_save && !ev.need_rescan() {
+            return;
+        }
         let visible = ev.paths.iter().any(|p| {
             p.strip_prefix(&watched_root).is_ok_and(|relative| {
                 !relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -334,10 +587,30 @@ struct Sheet {
     name: String,
     rows: Vec<Vec<String>>,
     more: usize,
+    /// İlk satırın sayfadaki 0 tabanlı satır numarası (veri A1'den başlamayabilir).
+    row0: usize,
 }
 
 fn cell(c: &calamine::Data) -> String {
     use calamine::{Data, DataType};
+    use chrono::Timelike;
+    if let Data::DateTime(x) = c {
+        if x.is_duration() {
+            // [h]:mm(:ss) — 36 saat "36:00" olarak
+            let ms = (x.as_f64() * 86_400_000.0).round() as i64;
+            let sign = if ms < 0 { "-" } else { "" };
+            let secs = (ms.abs() + 500) / 1000;
+            let (h, m, sec) = (secs / 3600, secs / 60 % 60, secs % 60);
+            return if sec == 0 { format!("{sign}{h}:{m:02}") } else { format!("{sign}{h}:{m:02}:{sec:02}") };
+        }
+        if (0.0..1.0).contains(&x.as_f64()) {
+            // yalnız saat (tarih kısmı 0 → 31.12.1899 göstermeyelim)
+            if let Some(dt) = x.as_datetime() {
+                let fmt = if dt.second() == 0 { "%H:%M" } else { "%H:%M:%S" };
+                return dt.format(fmt).to_string();
+            }
+        }
+    }
     if matches!(c, Data::DateTime(_) | Data::DateTimeIso(_)) {
         if let Some(dt) = c.as_datetime() {
             let t = dt.format("%H:%M").to_string();
@@ -348,15 +621,81 @@ fn cell(c: &calamine::Data) -> String {
     c.to_string()
 }
 
+const MAX_COLS: usize = 1000;
+
+/// Hücreleri sırayla okuyup yalnız gösterilecek ilk MAX_ROWS satırı (ve MAX_COLS sütunu)
+/// tutar: uzaktaki tek bir hücre yüzünden koca bir aralık belleğe alınmaz.
+/// Dönüş: (satırlar, ilk satırın 0 tabanlı numarası, gösterilmeyen satır sayısı).
+fn collect_cells(
+    mut next: impl FnMut() -> Result<Option<(u32, u32, calamine::Data)>, String>,
+) -> Result<(Vec<Vec<String>>, usize, usize), String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let (mut row0, mut last) = (None::<u32>, 0u32);
+    while let Some((r, c, v)) = next()? {
+        let text = cell(&v);
+        if text.is_empty() {
+            continue;
+        }
+        let first = *row0.get_or_insert(r);
+        if r < first {
+            continue; // sıra dışı satır (olağan değil)
+        }
+        last = last.max(r);
+        let (i, k) = ((r - first) as usize, c as usize);
+        if i >= MAX_ROWS || k >= MAX_COLS {
+            continue;
+        }
+        if rows.len() <= i {
+            rows.resize_with(i + 1, Vec::new);
+        }
+        let row = &mut rows[i];
+        if row.len() <= k {
+            row.resize(k + 1, String::new());
+        }
+        row[k] = text;
+    }
+    let first = row0.unwrap_or(0);
+    let total = if row0.is_some() { (last - first) as usize + 1 } else { 0 };
+    Ok((rows, first as usize, total.saturating_sub(MAX_ROWS)))
+}
+
 #[tauri::command]
 async fn read_sheet(path: String) -> R<Vec<Sheet>> {
-    use calamine::{open_workbook_auto, Reader as _};
+    use calamine::{open_workbook_auto, Data, Reader as _, Sheets};
     let mut wb = open_workbook_auto(&path).map_err(e)?;
     let mut out = Vec::new();
     for name in wb.sheet_names().to_owned() {
-        let Ok(range) = wb.worksheet_range(&name) else { continue };
-        let rows = range.rows().take(MAX_ROWS).map(|r| r.iter().map(cell).collect()).collect();
-        out.push(Sheet { name, rows, more: range.height().saturating_sub(MAX_ROWS) });
+        // xlsx / xlsb: hücre hücre okunur (bellek gösterilen kısımla sınırlı).
+        // xls / ods: kütüphane yalnız tüm aralığı verir (xls zaten 65536×256 ile sınırlı).
+        macro_rules! stream {
+            ($book:expr) => {
+                $book.worksheet_cells_reader(&name).map_err(e).and_then(|mut rd| {
+                    collect_cells(|| {
+                        rd.next_cell().map_err(e).map(|o| {
+                            o.map(|c| {
+                                let (r, k) = c.get_position();
+                                (r, k, Data::from(c.get_value().clone()))
+                            })
+                        })
+                    })
+                })
+            };
+        }
+        let read = match &mut wb {
+            Sheets::Xlsx(b) => stream!(b),
+            Sheets::Xlsb(b) => stream!(b),
+            _ => wb.worksheet_range(&name).map_err(e).and_then(|range| {
+                let mut cells = range.used_cells().map(|(r, c, v)| {
+                    let (r0, c0) = range.start().unwrap_or((0, 0));
+                    (r as u32 + r0, c as u32 + c0, v.clone())
+                });
+                collect_cells(|| Ok(cells.next()))
+            }),
+        };
+        match read {
+            Ok((rows, row0, more)) => out.push(Sheet { name, rows, more, row0 }),
+            Err(err) => out.push(Sheet { name, rows: vec![vec![format!("Okunamadı: {err}")]], more: 0, row0: 0 }),
+        }
     }
     Ok(out)
 }
@@ -384,14 +723,49 @@ fn zip_str(z: &mut ZipArchive<File>, name: &str) -> R<String> {
     Ok(out)
 }
 
-fn docx_img(z: &mut ZipArchive<File>, rels: &HashMap<String, String>, id: &str) -> Option<String> {
-    let target = rels.get(id)?;
-    let p = match target.strip_prefix('/') {
-        Some(t) => t.to_string(),
-        None => format!("word/{target}"),
+/// OPC ilişki dosyası (.rels): (Id, Type, Target, harici mi).
+fn parse_rels(xml: &str) -> Vec<(String, String, String, bool)> {
+    let mut v = Vec::new();
+    let mut rr = Reader::from_str(xml);
+    loop {
+        match rr.read_event() {
+            Ok(Event::Empty(t)) | Ok(Event::Start(t)) if t.name().as_ref() == b"Relationship" => {
+                if let (Some(id), Some(tg)) = (attr(&t, b"Id"), attr(&t, b"Target")) {
+                    let ty = attr(&t, b"Type").unwrap_or_default();
+                    let ext = attr(&t, b"TargetMode").is_some_and(|m| m == "External");
+                    v.push((id, ty, tg, ext));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Parça içi göreli hedefi zip içindeki yola çevirir ("media/a.png", "../x", "/word/y").
+fn part_path(base_dir: &str, target: &str) -> String {
+    let (start, rest) = match target.strip_prefix('/') {
+        Some(t) => ("", t),
+        None => (base_dir, target),
     };
+    let mut v: Vec<&str> = start.split('/').filter(|x| !x.is_empty()).collect();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                v.pop();
+            }
+            x => v.push(x),
+        }
+    }
+    v.join("/")
+}
+
+fn docx_img(z: &mut ZipArchive<File>, rels: &HashMap<String, String>, id: &str) -> Option<String> {
+    let p = rels.get(id)?;
     let mut buf = Vec::new();
-    z.by_name(&p).ok()?.read_to_end(&mut buf).ok()?;
+    z.by_name(p).ok()?.read_to_end(&mut buf).ok()?;
     let ext = p.rsplit('.').next().unwrap_or("").to_lowercase();
     let mime = match ext.as_str() {
         "jpg" | "jpeg" => "image/jpeg",
@@ -419,97 +793,250 @@ fn heading(style: &str) -> Option<u8> {
     None
 }
 
+/// word/numbering.xml: numId → abstractNumId, (abstractNumId, ilvl) → numFmt,
+/// ve w:num içindeki düzey geçersiz kılmaları.
 #[derive(Default)]
-struct Dx {
-    out: String,
-    para: String,
+struct Numbering {
+    num_abs: HashMap<String, String>,
+    abs_fmt: HashMap<(String, u8), String>,
+    num_fmt: HashMap<(String, u8), String>,
+}
+
+impl Numbering {
+    fn parse(xml: &str) -> Self {
+        let mut n = Numbering::default();
+        let (mut abs, mut num, mut lvl): (Option<String>, Option<String>, Option<u8>) = (None, None, None);
+        let mut r = Reader::from_str(xml);
+        loop {
+            let (t, open) = match r.read_event() {
+                Ok(Event::Start(t)) => (t, true),
+                Ok(Event::Empty(t)) => (t, false),
+                Ok(Event::End(t)) => {
+                    match t.name().as_ref() {
+                        b"w:abstractNum" => abs = None,
+                        b"w:num" => num = None,
+                        b"w:lvl" => lvl = None,
+                        _ => {}
+                    }
+                    continue;
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => continue,
+            };
+            match t.name().as_ref() {
+                b"w:abstractNum" if open => abs = attr(&t, b"w:abstractNumId"),
+                b"w:num" if open => num = attr(&t, b"w:numId"),
+                b"w:lvl" if open => lvl = attr(&t, b"w:ilvl").and_then(|v| v.parse().ok()),
+                b"w:abstractNumId" => {
+                    if let (Some(nm), Some(v)) = (&num, attr(&t, b"w:val")) {
+                        n.num_abs.insert(nm.clone(), v);
+                    }
+                }
+                b"w:numFmt" => {
+                    let (Some(l), Some(v)) = (lvl, attr(&t, b"w:val")) else { continue };
+                    if let Some(a) = &abs {
+                        n.abs_fmt.insert((a.clone(), l), v);
+                    } else if let Some(nm) = &num {
+                        n.num_fmt.insert((nm.clone(), l), v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        n
+    }
+
+    /// Listenin açılış etiketi: madde → <ul>, sayı/harf/Roma → <ol>.
+    fn open_tag(&self, num_id: &str, ilvl: u8) -> &'static str {
+        let key = (num_id.to_string(), ilvl);
+        let fmt = self.num_fmt.get(&key).or_else(|| {
+            let a = self.num_abs.get(num_id)?;
+            self.abs_fmt.get(&(a.clone(), ilvl))
+        });
+        match fmt.map(String::as_str) {
+            None | Some("bullet" | "none" | "") => "<ul>",
+            Some("lowerLetter") => "<ol type=\"a\">",
+            Some("upperLetter") => "<ol type=\"A\">",
+            Some("lowerRoman") => "<ol type=\"i\">",
+            Some("upperRoman") => "<ol type=\"I\">",
+            Some(_) => "<ol>",
+        }
+    }
+}
+
+/// Bir paragrafın durumu. Metin kutusundaki iç paragraflar dışındakini bozmasın diye yığında tutulur.
+#[derive(Default)]
+struct Para {
+    html: String,
     style: String,
-    list: bool,
-    in_list: bool,
+    num_id: Option<String>,
+    ilvl: u8,
     in_r: bool,
     in_t: bool,
     b: bool,
     i: bool,
     u: bool,
     st: bool,
+    /// Paragraf içindeki metin kutularının HTML'i; paragraftan sonra yazılır.
+    after: String,
+}
+
+#[derive(Default)]
+struct Dx {
+    out: String,
+    p: Para,
+    /// Açık w:p sayısı; > 1 ise metin kutusu içindeyiz.
+    depth: usize,
+    outer: Vec<Para>,
+    /// Açık listeler (numId, açılış etiketi), düzey sırasıyla.
+    lists: Vec<(String, &'static str)>,
+    numbering: Numbering,
 }
 
 impl Dx {
+    /// Tablo etiketleri: metin kutusu içindeyse dış paragrafın arkasına.
+    fn emit(&mut self, h: &str) {
+        if self.depth > 0 { self.p.after.push_str(h) } else { self.out.push_str(h) }
+    }
     fn close_list(&mut self) {
-        if self.in_list {
-            self.out.push_str("</ul>");
-            self.in_list = false;
+        while let Some((_, open)) = self.lists.pop() {
+            self.out.push_str(if open.starts_with("<ol") { "</li></ol>" } else { "</li></ul>" });
+        }
+    }
+    fn close_list_top(&mut self) {
+        if self.depth == 0 {
+            self.close_list();
         }
     }
     fn text(&mut self, t: &str) {
+        let p = &mut self.p;
         let mut h = esc(t);
-        if self.st { h = format!("<s>{h}</s>"); }
-        if self.u { h = format!("<u>{h}</u>"); }
-        if self.i { h = format!("<i>{h}</i>"); }
-        if self.b { h = format!("<b>{h}</b>"); }
-        self.para.push_str(&h);
+        if p.st { h = format!("<s>{h}</s>"); }
+        if p.u { h = format!("<u>{h}</u>"); }
+        if p.i { h = format!("<i>{h}</i>"); }
+        if p.b { h = format!("<b>{h}</b>"); }
+        p.html.push_str(&h);
+    }
+    fn start_p(&mut self) {
+        if self.depth > 0 {
+            self.outer.push(std::mem::take(&mut self.p));
+        }
+        self.p = Para::default();
+        self.depth += 1;
+    }
+    fn list_item(&mut self, id: String, ilvl: u8) {
+        let open = self.numbering.open_tag(&id, ilvl);
+        let lvl = ilvl.min(8) as usize + 1;
+        while self.lists.len() > lvl {
+            let (_, o) = self.lists.pop().unwrap_or_default();
+            self.out.push_str(if o.starts_with("<ol") { "</li></ol>" } else { "</li></ul>" });
+        }
+        if self.lists.len() == lvl {
+            let same = self.lists.last().is_some_and(|(i, o)| *i == id && *o == open);
+            if same {
+                self.out.push_str("</li>");
+            } else {
+                let (_, o) = self.lists.pop().unwrap_or_default();
+                self.out.push_str(if o.starts_with("<ol") { "</li></ol>" } else { "</li></ul>" });
+            }
+        }
+        while self.lists.len() < lvl {
+            self.out.push_str(open);
+            self.lists.push((id.clone(), open));
+        }
+        self.out.push_str("<li>");
     }
     fn end_p(&mut self) {
-        let c = std::mem::take(&mut self.para);
-        if self.list {
-            if !self.in_list {
-                self.out.push_str("<ul>");
-                self.in_list = true;
+        if self.depth == 0 {
+            return;
+        }
+        self.depth -= 1;
+        let p = std::mem::take(&mut self.p);
+        let h = heading(&p.style);
+        let block = match h {
+            _ if p.html.trim().is_empty() => String::new(),
+            Some(n) => format!("<h{n}>{}</h{n}>", p.html),
+            None => format!("<p>{}</p>", p.html),
+        };
+        if self.depth > 0 {
+            // metin kutusu paragrafı: dış paragraftan sonra yazılmak üzere
+            self.p = self.outer.pop().unwrap_or_default();
+            self.p.after.push_str(&block);
+            self.p.after.push_str(&p.after);
+            return;
+        }
+        // numId=0 liste değil; numaralı başlık başlık olarak kalır
+        match p.num_id.filter(|n| n != "0" && h.is_none()) {
+            Some(id) => {
+                self.list_item(id, p.ilvl);
+                self.out.push_str(&p.html);
             }
-            self.out.push_str(&format!("<li>{c}</li>"));
-            return;
+            None => {
+                self.close_list();
+                self.out.push_str(&block);
+            }
         }
-        self.close_list();
-        if c.trim().is_empty() {
-            return;
-        }
-        match heading(&self.style) {
-            Some(n) => self.out.push_str(&format!("<h{n}>{c}</h{n}>")),
-            None => self.out.push_str(&format!("<p>{c}</p>")),
-        }
+        self.out.push_str(&p.after);
     }
 }
 
 fn docx_to_html(path: &str) -> R<String> {
     let mut z = ZipArchive::new(File::open(path).map_err(e)?).map_err(|_| "Geçerli bir .docx değil (eski .doc desteklenmez)".to_string())?;
-    let doc = zip_str(&mut z, "word/document.xml")?;
-    let rels_xml = zip_str(&mut z, "word/_rels/document.xml.rels").unwrap_or_default();
+    // Ana parça _rels/.rels'ten (Word Online "document2.xml" kullanabilir).
+    let root_rels = zip_str(&mut z, "_rels/.rels").unwrap_or_default();
+    let main = parse_rels(&root_rels)
+        .into_iter()
+        .find(|(_, ty, _, ext)| !ext && ty.ends_with("/officeDocument"))
+        .map(|(_, _, tg, _)| part_path("", &tg))
+        .filter(|p| z.by_name(p).is_ok())
+        .unwrap_or_else(|| "word/document.xml".into());
+    let (base_dir, file) = main.rsplit_once('/').unwrap_or(("", &main));
+    let rels_path = if base_dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{base_dir}/_rels/{file}.rels") };
+    let doc = zip_str(&mut z, &main)?;
+    let rels_list = parse_rels(&zip_str(&mut z, &rels_path).unwrap_or_default());
 
     let mut rels = HashMap::new();
-    let mut rr = Reader::from_str(&rels_xml);
-    loop {
-        match rr.read_event() {
-            Ok(Event::Empty(t)) | Ok(Event::Start(t)) if t.name().as_ref() == b"Relationship" => {
-                if let (Some(id), Some(tg)) = (attr(&t, b"Id"), attr(&t, b"Target")) {
-                    rels.insert(id, tg);
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+    let mut numbering_path = part_path(base_dir, "numbering.xml");
+    for (id, ty, tg, ext) in rels_list {
+        if ext {
+            continue;
         }
+        let p = part_path(base_dir, &tg);
+        if ty.ends_with("/numbering") {
+            numbering_path = p.clone();
+        }
+        rels.insert(id, p);
     }
 
-    let mut x = Dx::default();
+    let mut x = Dx { numbering: Numbering::parse(&zip_str(&mut z, &numbering_path).unwrap_or_default()), ..Dx::default() };
+    // mc:AlternateContent yığını: bu blokta bir seçenek işlendi mi
+    let mut alt: Vec<bool> = Vec::new();
     let mut r = Reader::from_str(&doc);
     loop {
         let (t, open) = match r.read_event().map_err(e)? {
             Event::Start(t) => (t, true),
             Event::Empty(t) => (t, false),
-            Event::Text(t) if x.in_t => {
+            Event::Text(t) if x.p.in_t => {
                 let txt = t.unescape().map_err(e)?;
                 x.text(&txt);
                 continue;
             }
             Event::End(t) => {
                 match t.name().as_ref() {
-                    b"w:t" => x.in_t = false,
-                    b"w:r" => x.in_r = false,
+                    b"w:t" => x.p.in_t = false,
+                    b"w:r" => x.p.in_r = false,
                     b"w:p" => x.end_p(),
-                    b"w:tc" => x.out.push_str("</td>"),
-                    b"w:tr" => x.out.push_str("</tr>"),
+                    b"w:tc" => {
+                        x.close_list_top(); // liste hücre dışına taşmasın
+                        x.emit("</td>");
+                    }
+                    b"w:tr" => x.emit("</tr>"),
                     b"w:tbl" => {
-                        x.close_list();
-                        x.out.push_str("</table>");
+                        x.close_list_top();
+                        x.emit("</table>");
+                    }
+                    b"mc:AlternateContent" => {
+                        alt.pop();
                     }
                     _ => {}
                 }
@@ -519,35 +1046,40 @@ fn docx_to_html(path: &str) -> R<String> {
             _ => continue,
         };
         match t.name().as_ref() {
-            b"w:p" if open => {
-                x.para.clear();
-                x.style.clear();
-                x.list = false;
+            b"mc:AlternateContent" if open => alt.push(false),
+            // Word metin kutusunu hem Choice (DrawingML) hem Fallback (VML) olarak yazar:
+            // yalnız ilk seçenek işlenir, gerisi atlanır.
+            b"mc:Choice" | b"mc:Fallback" if open => {
+                if alt.last_mut().is_some_and(|done| std::mem::replace(done, true)) {
+                    r.read_to_end(t.name()).map_err(e)?;
+                }
             }
-            b"w:pStyle" => x.style = attr(&t, b"w:val").unwrap_or_default(),
-            b"w:numPr" => x.list = true,
+            b"w:p" if open => x.start_p(),
+            b"w:pStyle" => x.p.style = attr(&t, b"w:val").unwrap_or_default(),
+            b"w:numId" => x.p.num_id = attr(&t, b"w:val"),
+            b"w:ilvl" => x.p.ilvl = attr(&t, b"w:val").and_then(|v| v.parse().ok()).unwrap_or(0),
             b"w:r" if open => {
-                x.in_r = true;
-                (x.b, x.i, x.u, x.st) = (false, false, false, false);
+                x.p.in_r = true;
+                (x.p.b, x.p.i, x.p.u, x.p.st) = (false, false, false, false);
             }
-            b"w:b" if x.in_r => x.b = on(&t),
-            b"w:i" if x.in_r => x.i = on(&t),
-            b"w:u" if x.in_r => x.u = on(&t),
-            b"w:strike" if x.in_r => x.st = on(&t),
-            b"w:t" if open => x.in_t = true,
-            b"w:tab" if x.in_r => x.para.push_str("&emsp;"),
-            b"w:br" if x.in_r => x.para.push_str("<br>"),
+            b"w:b" if x.p.in_r => x.p.b = on(&t),
+            b"w:i" if x.p.in_r => x.p.i = on(&t),
+            b"w:u" if x.p.in_r => x.p.u = on(&t),
+            b"w:strike" if x.p.in_r => x.p.st = on(&t),
+            b"w:t" if open => x.p.in_t = true,
+            b"w:tab" if x.p.in_r => x.p.html.push_str("&emsp;"),
+            b"w:br" if x.p.in_r => x.p.html.push_str("<br>"),
             b"a:blip" => {
                 if let Some(img) = attr(&t, b"r:embed").and_then(|id| docx_img(&mut z, &rels, &id)) {
-                    x.para.push_str(&img);
+                    x.p.html.push_str(&img);
                 }
             }
             b"w:tbl" if open => {
-                x.close_list();
-                x.out.push_str("<table>");
+                x.close_list_top();
+                x.emit("<table>");
             }
-            b"w:tr" if open => x.out.push_str("<tr>"),
-            b"w:tc" if open => x.out.push_str("<td>"),
+            b"w:tr" if open => x.emit("<tr>"),
+            b"w:tc" if open => x.emit("<td>"),
             _ => {}
         }
     }
@@ -569,11 +1101,11 @@ struct Hit {
     text: String,
 }
 
-// JS'teki toLocaleLowerCase('tr') ile aynı: I→ı, İ→i; karakter sayısı korunur.
+// Büyük/küçük harf ve noktalı/noktasız i farkı yok sayılır: I, ı, İ, i → i
+// (JS'teki Ctrl+F ile aynı). Karakter sayısı korunur.
 fn fold(c: char) -> char {
     match c {
-        'I' => 'ı',
-        'İ' => 'i',
+        'I' | 'ı' | 'İ' | 'i' => 'i',
         _ => c.to_lowercase().next().unwrap_or(c),
     }
 }
@@ -597,7 +1129,7 @@ async fn search_all(paths: Vec<String>, q: String) -> Vec<Hit> {
         if bytes.len() > 20_000_000 {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let text = decode(bytes).0;
         let mut n = 0;
         for (i, line) in text.lines().enumerate() {
             let chars: Vec<char> = line.chars().collect();
@@ -634,8 +1166,8 @@ fn main() {
         .manage(Watch(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             default_vault, list_tree, read_text, write_text, read_bytes, create_note, create_dir,
-            rename, move_entry, trash, import_file, save_attachment, render_md, read_sheet, read_docx,
-            search_all, restore, watch_vault
+            rename, move_entry, copy_entry, trash, import_file, save_attachment, render_md, read_sheet,
+            read_docx, search_all, restore, watch_vault
         ])
         .run(tauri::generate_context!())
         .expect("uygulama başlatılamadı");

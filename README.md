@@ -16,10 +16,11 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 
 ## Özellikler
 
-- **Canlı önizlemeli Markdown:** sözdizimi yalnızca imlecin olduğu satırda görünür; başlıklar, listeler, görev kutucukları, resimler ve `[[wiki]]` bağlantıları yazarken biçimlenir.
+- **Canlı önizlemeli Markdown:** sözdizimi yalnızca imlecin olduğu satırda görünür; başlıklar, listeler, görev kutucukları, resimler ve `[[wiki]]` bağlantıları yazarken biçimlenir. Kod bloklarında `bash`, `python`, `java`, `js`/`ts`, `json`, `html`/`css`, `sql`, `c`/`cpp`, `rust` ve `yaml` renklendirilir; imleç bloktan çıkınca ``` çitleri gizlenir.
+- **Biçimlendirme menüsü:** metne sağ tık ile kalın, italik, üstü çizili, vurgu (`==vurgu==`), kod, liste, tablo ve pano işlemleri. Seçim yokken sağ tıklanan kelime otomatik seçilir.
 - **Otomatik kayıt:** `.md` ve `.txt` dosyaları doğrudan düzenleyicide açılır, kaydetmeye gerek yok.
 - **Okuma görünümü:** `Ctrl+E` ile salt okunur önizleme.
-- **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML ve resimler.
+- **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML ve resimler. CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
 - **Sekmeler**, dosya ağacı, sürükle-bırak ile ekler (`ekler/` klasörüne kaydedilir).
 - **Arama:** `Ctrl+P` ile dosya, `Ctrl+F` ile not içinde arama (PDF dahil).
 - **Yakınlaştırma:** `Ctrl+tekerlek`.
