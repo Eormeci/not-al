@@ -4,7 +4,8 @@ import { EditorState, StateField, StateEffect, Prec, Transaction, Facet } from '
 import { EditorView, ViewPlugin, Decoration, WidgetType, keymap } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
-import { syntaxTree, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage } from '@codemirror/language';
+import { syntaxTree, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage,
+  codeFolding, foldable, foldEffect, unfoldEffect, foldedRanges, foldAll, unfoldAll } from '@codemirror/language';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { java } from '@codemirror/lang-java';
@@ -361,12 +362,13 @@ function livePreview(opts) {
         if (!on(a)) { hide(a, labelFrom); hide(b - 2, b); }
       }
 
-      // ==vurgu== (markdown sözdiziminde yok, elle bulunur); kod içinde aranmaz
-      for (const mm of text.matchAll(/==(?=\S)([^\n]*?\S)==/g)) {
+      // ==vurgu== / =={g}vurgu== / =={r}vurgu== (markdown sözdiziminde yok, elle bulunur); kod içinde aranmaz
+      for (const mm of text.matchAll(/==(?:\{([gyr])\}\s*)?(?=\S)([^\n]*?\S)==/g)) {
         const a = from + mm.index, b = a + mm[0].length;
         if (code.some(([ca, cb]) => a < cb && b > ca)) continue;
-        const labelFrom = a + 2;
-        mark(labelFrom, b - 2, { class: 'cm-hl' });
+        const color = mm[1] ? ` cm-hl-${mm[1]}` : '';
+        const labelFrom = b - 2 - mm[2].length;
+        mark(labelFrom, b - 2, { class: 'cm-hl' + color });
         if (!on(a)) { hide(a, labelFrom); hide(b - 2, b); }
       }
     }
@@ -793,6 +795,79 @@ const tableField = StateField.define({
   provide: field => EditorView.decorations.from(field, value => value.decorations),
 });
 
+// ---------- başlık katlama ----------
+// Başlık satırının solunda, fareyle üstüne gelince görünen ▾ / ▸ düğmesi.
+// Katlanan aralığı lang-markdown'ın başlık bölümü (headerIndent) belirler.
+function foldedAt(state, line) {
+  let hit = null;
+  foldedRanges(state).between(line.to, line.to + 1, (from, to) => { if (from === line.to) hit = { from, to }; });
+  return hit;
+}
+
+function toggleFoldAt(view, pos) {
+  const line = view.state.doc.lineAt(pos);
+  const folded = foldedAt(view.state, line);
+  if (folded) return view.dispatch({ effects: unfoldEffect.of(folded) });
+  const range = foldable(view.state, line.from, line.to);
+  if (range) view.dispatch({ effects: foldEffect.of(range) });
+}
+
+class FoldWidget extends WidgetType {
+  constructor(open) { super(); this.open = open; }
+  eq(o) { return o.open === this.open; }
+  toDOM(view) {
+    const b = document.createElement('span');
+    b.className = 'cm-fold-btn' + (this.open ? '' : ' cm-fold-closed');
+    b.textContent = this.open ? '▾' : '▸';
+    b.title = this.open ? 'Başlığı katla' : 'Başlığı aç';
+    b.addEventListener('mousedown', e => {
+      e.preventDefault();
+      toggleFoldAt(view, view.posAtDOM(b));
+    });
+    return b;
+  }
+  ignoreEvent() { return true; }
+}
+
+function foldButtons(view) {
+  const deco = [];
+  const { state } = view;
+  for (const { from, to } of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from, to,
+      enter: node => {
+        if (!/^ATXHeading\d$/.test(node.name)) return node.name === 'Document' ? undefined : false;
+        const line = state.doc.lineAt(node.from);
+        const open = !foldedAt(state, line);
+        if (open && !foldable(state, line.from, line.to)) return false;
+        deco.push(Decoration.widget({ widget: new FoldWidget(open), side: -1 }).range(line.from));
+        return false;
+      },
+    });
+  }
+  return Decoration.set(deco, true);
+}
+
+const headingFold = [
+  codeFolding({
+    placeholderDOM: (view, onclick) => {
+      const s = document.createElement('span');
+      s.className = 'cm-fold-ph';
+      s.textContent = '…';
+      s.title = 'Katlanmış bölümü aç';
+      s.onclick = onclick;
+      return s;
+    },
+  }),
+  ViewPlugin.fromClass(class {
+    constructor(view) { this.decorations = foldButtons(view); }
+    update(u) {
+      if (u.docChanged || u.viewportChanged || foldedRanges(u.startState) !== foldedRanges(u.state)
+          || syntaxTree(u.startState) !== syntaxTree(u.state)) this.decorations = foldButtons(u.view);
+    }
+  }, { decorations: v => v.decorations }),
+];
+
 // ---------- tema ----------
 const theme = EditorView.theme({
   '&': { height: '100%', fontSize: 'calc(16px * var(--z, 1))', backgroundColor: 'var(--bg)' },
@@ -805,7 +880,7 @@ const theme = EditorView.theme({
 });
 
 // ---------- kurulum ----------
-// opts: { doc, md, onChange, keys, onPaste, onContextMenu, resolveImage, openLink }
+// opts: { doc, md, onChange, onSelect, keys, onPaste, onContextMenu, resolveImage, openLink }
 export function createEditor(parent, opts) {
   const ext = [
     history(),
@@ -821,14 +896,17 @@ export function createEditor(parent, opts) {
     EditorView.contentAttributes.of({ spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' }),
     Prec.highest(keymap.of(Object.entries(opts.keys || {}).map(([key, run]) => ({ key, run: () => (run(), true) })))),
     keymap.of([...(opts.md ? markdownKeymap : []), indentWithTab, ...defaultKeymap, ...historyKeymap]),
-    EditorView.updateListener.of(u => { if (u.docChanged) opts.onChange?.(u.state.doc, u.view, u.changes); }),
+    EditorView.updateListener.of(u => {
+      if (u.docChanged) opts.onChange?.(u.state.doc, u.view, u.changes);
+      if (u.docChanged || u.selectionSet) opts.onSelect?.(u.view);
+    }),
     EditorView.domEventHandlers({
       paste: e => opts.onPaste?.(e) === true,
       contextmenu: e => opts.onContextMenu?.(e) === true,
     }),
   ];
   if (opts.md) {
-    ext.push(markdown({ base: markdownLanguage, codeLanguages, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts));
+    ext.push(markdown({ base: markdownLanguage, codeLanguages, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts), headingFold);
   }
   const view = new EditorView({ parent, state: opts.state ?? EditorState.create({ doc: opts.doc, extensions: ext }) });
 
@@ -861,10 +939,22 @@ export function createEditor(parent, opts) {
       const deco = Decoration.set(ranges.map(([a, b], i) =>
         Decoration.mark({ class: i === cur ? 'cm-hit cm-hit-cur' : 'cm-hit' }).range(a, b)));
       const effects = [setHits.of(deco)];
+      // seçili eşleşme katlanmış bir başlığın içindeyse o katı aç
+      if (ranges[cur]) foldedRanges(view.state).between(ranges[cur][0], ranges[cur][1], (from, to) => {
+        effects.push(unfoldEffect.of({ from, to }));
+      });
       if (scroll && ranges[cur]) effects.push(EditorView.scrollIntoView(ranges[cur][0], { y: 'center' }));
       view.dispatch({ effects });
     },
     refresh() { view.dispatch({ effects: refresh.of(null) }); view.requestMeasure(); },
+    foldAll() { foldAll(view); },
+    unfoldAll() { unfoldAll(view); },
+    // ana hat: başlığı ekranın üstüne getir, imleci oraya koy
+    revealPos(pos) {
+      pos = Math.min(pos, view.state.doc.length);
+      view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 24 }) });
+    },
+    toggleFold() { toggleFoldAt(view, view.state.selection.main.head); },
     destroy() { view.destroy(); },
   };
 }

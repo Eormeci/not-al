@@ -60,6 +60,10 @@ All backend code is in this single file, and every command is async. File-system
   - Ctrl+E toggles a read-only rendered preview, which uses `render_md`. Its HTML goes through `safeHtml` (tag/attribute allowlist, ids prefixed `u-`): raw HTML in a note must never run in the app page, which has the Tauri API.
   - A tab does not cache its text: switching back re-reads the file (or the pending/failed save), and window focus reloads open md/txt/csv that changed on disk. Failed saves stay in `failedSaves` and closing the window asks before discarding them.
   - The formatting actions in the `FMT` object open from the right-click `#fmt` popup, not a toolbar. They operate through a textarea-like adapter API.
+- **Ctrl+H replace** works only in the md/txt editor (md preview switches to the editor). Replace-all is one CodeMirror transaction, so a single Ctrl+Z undoes it. `Ctrl+Shift+B` is the heading shortcut (Ctrl+H used to be).
+- **Global search (Ctrl+Shift+F)**: `parseQuery` splits the query into terms (AND per file), `"phrases"`, `-exclude`, `yol:`/`-yol:` path filters (applied in JS) and one `/regex/`. `search_all` caches decoded + case-folded file text by mtime/size and returns snippet marks as UTF-16 offsets. Replace-in-files (⇄) needs one term or a regex, touches only md/txt, and edits notes that are open through their editor (undoable) and other files with `write_text`.
+- **Outline (Ctrl+Shift+O)** replaces the tree in the sidebar like global search does (`body.outline`); `headingsOf` skips fenced code. **Heading folding** uses lang-markdown's fold service with `codeFolding()` and a ▾/▸ widget (`headingFold` in `editor/main.js`); `setHits` unfolds a fold that hides the current hit.
+- **Command palette (Ctrl+Shift+P)**: the `COMMANDS` table in `app.js`; recently used commands are kept in localStorage `recentCmds`.
 - **Ctrl+F search** works differently per view:
   - editor: `setHits` decorations
   - DOM views: `<mark>` wrapping

@@ -10,14 +10,26 @@
 <aside id="side">
   <header>
     <span id="vault" title="Klasörü değiştir"></span>
+    <button id="outline-btn" title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
     <button id="collapse-side" title="Kenar çubuğunu kapat (Ctrl+\)" aria-label="Kenar çubuğunu kapat">«</button>
   </header>
   <input id="filter" placeholder="Ara…  (Ctrl+P)" spellcheck="false">
   <input id="ask" hidden spellcheck="false">
   <div id="gsearch" hidden>
-    <input id="gq" placeholder="Tüm dosyalarda ara…  (Esc: kapat)" spellcheck="false">
+    <div class="gq-row">
+      <input id="gq" placeholder="Tüm dosyalarda ara…  (Esc: kapat)" spellcheck="false">
+      <button id="gr-toggle" title="Tüm dosyalarda değiştir" aria-label="Tüm dosyalarda değiştir" aria-pressed="false">⇄</button>
+    </div>
+    <div class="gq-row" id="gr-row" hidden>
+      <input id="grq" placeholder="Şununla değiştir…" spellcheck="false">
+      <button id="gr-all" title="Bulunan her yerde değiştir">Tümü</button>
+    </div>
     <div id="ginfo"></div>
     <div id="gres"></div>
+  </div>
+  <div id="outline" hidden>
+    <div id="ol-title"></div>
+    <nav id="olist" aria-label="Ana hat"></nav>
   </div>
   <nav id="tree" aria-label="Dosyalar"></nav>
   <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
@@ -33,6 +45,12 @@
       <span id="qn"></span>
       <button id="qp" title="Önceki (Shift+Enter)">↑</button>
       <button id="qd" title="Sonraki (Enter)">↓</button>
+      <button id="qr" title="Değiştir (Ctrl+H)" aria-label="Değiştir" aria-pressed="false">⇄</button>
+      <span id="rep" hidden>
+        <input id="rq" placeholder="Şununla değiştir…" spellcheck="false">
+        <button id="r1" class="txt" title="Bunu değiştir (Enter)">Değiştir</button>
+        <button id="ra" class="txt" title="Tümünü değiştir (Ctrl+Enter)">Tümü</button>
+      </span>
       <button id="qx" title="Kapat (Esc)">✕</button>
     </span>
     <button id="mode" hidden></button>
@@ -71,9 +89,11 @@
     <button data-f="bold" title="Kalın — Ctrl+B" aria-label="Kalın" aria-keyshortcuts="Control+B"><b>B</b></button>
     <button data-f="italic" title="İtalik — Ctrl+I" aria-label="İtalik" aria-keyshortcuts="Control+I"><i>I</i></button>
     <button data-f="strike" title="Üstü çizili — Ctrl+Shift+S" aria-label="Üstü çizili" aria-keyshortcuts="Control+Shift+S"><s>S</s></button>
-    <button data-f="highlight" title="Vurgula — Ctrl+Shift+H" aria-label="Vurgula" aria-keyshortcuts="Control+Shift+H"><span class="fmt-hl" aria-hidden="true"></span></button>
+    <button data-f="highlight" title="Sarı vurgu — Ctrl+Shift+H" aria-label="Sarı vurgu" aria-keyshortcuts="Control+Shift+H"><span class="fmt-hl" aria-hidden="true"></span></button>
+    <button data-f="highlight" data-hl="g" title="Yeşil vurgu" aria-label="Yeşil vurgu"><span class="fmt-hl g" aria-hidden="true"></span></button>
+    <button data-f="highlight" data-hl="r" title="Kırmızı vurgu" aria-label="Kırmızı vurgu"><span class="fmt-hl r" aria-hidden="true"></span></button>
     <button data-f="code" title="Satır içi kod — Ctrl+`" aria-label="Satır içi kod"><code>&lt;/&gt;</code></button>
-    <button data-f="heading" title="Başlık — Ctrl+H" aria-label="Başlık" aria-keyshortcuts="Control+H">H</button>
+    <button data-f="heading" title="Başlık — Ctrl+Shift+B" aria-label="Başlık" aria-keyshortcuts="Control+Shift+B">H</button>
   </div>
   <div class="fmt-section">
     <div class="fmt-title">Pano</div>
@@ -82,6 +102,11 @@
       <button data-f="copy" title="Kopyala — Ctrl+C">Kopyala</button>
       <button data-f="paste" title="Yapıştır — Ctrl+V">Yapıştır</button>
       <button data-f="all" title="Tümünü seç — Ctrl+A">Tümü</button>
+    </div>
+  </div>
+  <div class="fmt-section fmt-fold">
+    <div class="fmt-grid">
+      <button data-f="foldall" title="Tüm başlıkları katla / aç"><span aria-hidden="true">▸</span>Başlıkları katla / aç</button>
     </div>
   </div>
   <div class="fmt-section">
@@ -107,6 +132,10 @@
       <button data-split="close" hidden><span aria-hidden="true">✕</span>Tek panel</button>
     </div>
   </div>
+</div>
+<div id="palette" hidden role="dialog" aria-label="Komutlar">
+  <input id="pq" placeholder="Komut ara…" spellcheck="false" autocomplete="off">
+  <div id="plist" role="listbox"></div>
 </div>
 <div id="sheetmenu" hidden></div>
 <div id="menu" hidden>

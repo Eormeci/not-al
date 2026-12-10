@@ -893,6 +893,7 @@ function focusPane(i, force = false) {
   selected = focusedNote()?.path ?? null;
   updateTreeSelection();
   refind();
+  refreshOutline();
 }
 
 async function activatePaneTab(p, i) {
@@ -952,7 +953,7 @@ async function showPaneTab(p, tab) {
   if (p.i === 0) { fmtEl.hidden = true; statusEl.textContent = ''; }
   if (!tab) {
     showPaneEmpty(p);
-    if (focused) { qnEl.textContent = ''; updateTreeSelection(); }
+    if (focused) { qnEl.textContent = ''; updateTreeSelection(); refreshOutline(); }
     return;
   }
   const { path } = tab;
@@ -982,6 +983,7 @@ async function showPaneTab(p, tab) {
     selected = path;
     updateTreeSelection();
     refind();
+    refreshOutline();
   }
 }
 
@@ -1134,7 +1136,9 @@ function layoutPdf(c = focusedNote(), surface = focusedView()) {
   const stopPage = (wrap, job) => {
     pagesInRange.delete(wrap);
     job.task?.cancel();
+    job.text?.cancel();
     job.canvas?.remove();
+    job.textDiv?.remove();
     job.page?.cleanup();
   };
   let observing = true;
@@ -1201,6 +1205,22 @@ async function drawPage(doc, wrap, job, width, dpr, active) {
   wrap.prepend(canvas);
   job.task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
   await job.task.promise;
+  if (!active()) return;
+  // seçilebilir metin: pdf.js'in şeffaf metin katmanı, tuvalin üstünde
+  const textDiv = job.textDiv = document.createElement('div');
+  textDiv.className = 'textLayer';
+  wrap.style.setProperty('--scale-factor', scale);
+  textDiv.addEventListener('mousedown', () => {
+    textDiv.classList.add('selecting');
+    addEventListener('mouseup', () => textDiv.classList.remove('selecting'), { once: true });
+  });
+  wrap.append(textDiv);
+  job.text = new pdfjs.TextLayer({
+    textContentSource: page.streamTextContent(),
+    container: textDiv,
+    viewport: page.getViewport({ scale }),
+  });
+  await job.text.render();
 }
 
 // ---------- md / txt düzenleyici (CodeMirror, canlı önizleme) ----------
@@ -1250,11 +1270,13 @@ function mountEditor(note, host, state) {
       }
       scheduleSave(source);
       refind(true);
+      if (source === focusedNote()) refreshOutline(300);
     },
+    onSelect: view => { if (view === edOf()?.view) markOutline(); },
     keys: {
       'Mod-f': openFind,
       'Mod-b': f('bold'), 'Mod-i': f('italic'), 'Mod-Shift-s': f('strike'), 'Mod-k': f('link'),
-      'Mod-h': f('heading'), 'Mod-`': f('code'), 'Mod-Shift-k': f('codeblock'),
+      'Mod-h': openReplace, 'Mod-Shift-b': f('heading'), 'Mod-`': f('code'), 'Mod-Shift-k': f('codeblock'),
       'Mod-Shift-h': f('highlight'),
       'Mod-Shift-8': f('ul'), 'Mod-Shift-7': f('ol'), 'Mod-Shift-9': f('task'),
     },
@@ -1404,13 +1426,15 @@ async function toggleMode(note = focusedNote(), surface = focusedView()) {
     showEditor(state?.doc === note.text ? state : undefined, note, surface);
   }
   refind();
+  refreshOutline();
 }
 
 // [[Not]] → [Not](<Not.md>),  ![[resim.png]] → ![](<resim.png>)
 // Kod blokları ve satır içi kod (`...`) olduğu gibi kalır.
 const CODE_SPANS = /^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?(?:\n[ \t>]*\1[`~]*[ \t]*(?=\n|$)|$(?![\s\S]))|$)|(`+)[^`\n](?:[^\n]*?[^`\n])??\2(?!`)/gm;
-// ==vurgu== → <mark>vurgu</mark>: açılış ve kapanış işaretinin yanı boşluk olamaz
-const HIGHLIGHT = /==(?=\S)([^\n]*?\S)==/g;
+// ==vurgu== → <mark>vurgu</mark>: açılış ve kapanış işaretinin yanı boşluk olamaz.
+// Renk isteğe bağlı: =={g}vurgu== yeşil, =={r}vurgu== kırmızı, renksiz sarı.
+const HIGHLIGHT = /==(?:\{([gyr])\}\s*)?(?=\S)([^\n]*?\S)==/g;
 function wikify(text) {
   const conv = part => part
     .replace(/(!?)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (m, bang, target, label) => {
@@ -1418,7 +1442,7 @@ function wikify(text) {
       if (bang) return `![](<${target}>)`;
       return `[${label || target}](<${wikiHref(target)}>)`;
     })
-    .replace(HIGHLIGHT, '<mark>$1</mark>');
+    .replace(HIGHLIGHT, (m, color, body) => color ? `<mark class="hl-${color}">${body}</mark>` : `<mark>${body}</mark>`);
   let out = '', last = 0;
   for (const m of text.matchAll(CODE_SPANS)) {
     out += conv(text.slice(last, m.index)) + m[0];
@@ -1456,7 +1480,7 @@ function safeHtml(html) {
       }
       if (el.id) el.id = 'u-' + el.id;        // uygulamanın kimlikleriyle çakışmasın
       if (el.hasAttribute('class')) {
-        const keep = el.getAttribute('class').split(/\s+/).filter(c => /^(language-[\w+#.-]+|footnote-[\w-]+)$/.test(c));
+        const keep = el.getAttribute('class').split(/\s+/).filter(c => /^(language-[\w+#.-]+|footnote-[\w-]+|hl-[gyr])$/.test(c));
         keep.length ? el.setAttribute('class', keep.join(' ')) : el.removeAttribute('class');
       }
       if (tag === 'input') el.setAttribute('disabled', '');
@@ -1556,7 +1580,13 @@ const fmtEl = $('#fmt');
 const runBefore = (v, i, ch) => { let n = 0; while (i - n > 0 && v[i - n - 1] === ch) n++; return n; };
 const runAfter = (v, i, ch) => { let n = 0; while (v[i + n] === ch) n++; return n; };
 function wrap(ta, mark, endMark = mark, ph = 'metin') {
-  const { selectionStart: a, selectionEnd: b, value: v } = ta;
+  const v = ta.value;
+  let a = ta.selectionStart, b = ta.selectionEnd;
+  // Seçimin başındaki/sonundaki boşluklar işaretin dışında kalsın: seçim satır
+  // sonuyla bitiyorsa kapanış işareti alt satıra kaymasın (kalın aralık yanlış
+  // yerlere yayılmasın).
+  while (a < b && /\s/.test(v[a])) a++;
+  while (b > a && /\s/.test(v[b - 1])) b--;
   let wrapped = v.slice(a - mark.length, a) === mark && v.slice(b, b + endMark.length) === endMark;
   if (wrapped && (mark === '*' || mark === '**')) {
     // "**x**" içinde italik: kalın işaretleri italik sayılmasın; "***x***" ikisini de taşır
@@ -1613,11 +1643,55 @@ function block(ta, text, selOff = 0, selLen = 0, keep = false) {
   replace(ta, a, keep ? a : ta.selectionEnd, pre + text + '\n', start, start + selLen);
 }
 
+// ==vurgu== sarı; =={g}vurgu== yeşil; =={r}vurgu== kırmızı. Zaten vurgulu
+// metinde renk değiştirir, aynı renge basınca vurguyu kaldırır.
+// Seçimin başındaki/sonundaki boşluklar (satır sonu dahil) vurgunun dışında
+// kalır: kapanış işareti alt satıra kaymaz.
+function hlAt(v, a, b) {
+  for (const m of v.matchAll(HIGHLIGHT)) {
+    const s = m.index, e = s + m[0].length;
+    if (a >= s && b <= e && b > s && a < e) {
+      const bodyTo = e - 2;
+      return { s, e, bodyFrom: bodyTo - m[2].length, bodyTo, color: m[1] };
+    }
+  }
+  return null;
+}
+function highlight(ta, color = '') {
+  const v = ta.value;
+  const a0 = ta.selectionStart, b0 = ta.selectionEnd;
+  const mark = color ? `=={${color}}` : '==';
+  const hit = hlAt(v, a0, b0);
+  if (hit) {
+    const body = v.slice(hit.bodyFrom, hit.bodyTo);
+    if (hit.color === (color || undefined)) {
+      return replace(ta, hit.s, hit.e, body, hit.bodyFrom, hit.bodyTo);
+    }
+    return replace(ta, hit.s, hit.e, mark + body + '==', hit.s + mark.length, hit.s + mark.length + body.length);
+  }
+  let a = a0, b = b0;
+  while (a < b && /\s/.test(v[a])) a++;
+  while (b > a && /\s/.test(v[b - 1])) b--;
+  const inner = v.slice(a, b);
+  if (!inner) {
+    replace(ta, a, b, mark + 'vurgu==', a + mark.length, a + mark.length + 5);
+    return;
+  }
+  // satır satır: her satırın yalnız metni vurgulanır; ayırıcı çizgiler (--- / ===) atlanır
+  const out = inner.split('\n').map(l => {
+    const core = l.trim();
+    return core && !/^[-=_*]{3,}$/.test(core) ? mark + core + '==' : l;
+  }).join('\n');
+  const selA = out.startsWith(mark) ? a + mark.length : a;
+  const selB = out.endsWith('==') ? a + out.length - 2 : a + out.length;
+  replace(ta, a, b, out, selA, selB);
+}
+
 const FMT = {
   bold: ta => wrap(ta, '**'),
   italic: ta => wrap(ta, '*'),
   strike: ta => wrap(ta, '~~'),
-  highlight: ta => wrap(ta, '==', '==', 'vurgu'),
+  highlight,
   code: ta => wrap(ta, '`', '`', 'kod'),
   heading,
   ul: ta => prefix(ta, '- '),
@@ -1663,6 +1737,7 @@ function showFmt(x, y, layoutsOnly = false) {
     button.hidden = mode === 'close' && layout === 'single';
     if (mode !== 'close') button.setAttribute('aria-pressed', String(mode === layout));
   }
+  fmtEl.querySelector('[data-f="foldall"]').hidden = focusedNote()?.kind !== 'md';
   fmtEl.hidden = false;
   // ölçü offsetWidth/offsetHeight: açılış animasyonundaki ölçek genişliği bozmasın
   const w = fmtEl.offsetWidth, h = fmtEl.offsetHeight;
@@ -1677,7 +1752,8 @@ fmtEl.addEventListener('click', ev => {
   hideFmt();
   const ta = edOf();
   if (b.dataset.split) setLayout(b.dataset.split);
-  else if (ta) FMT[b.dataset.f](ta);
+  else if (b.dataset.f === 'foldall') toggleFoldAll();
+  else if (ta) FMT[b.dataset.f](ta, b.dataset.hl);
 });
 document.addEventListener('mousedown', ev => { if (!fmtEl.contains(ev.target)) hideFmt(); });
 window.addEventListener('blur', hideFmt);
@@ -2590,6 +2666,7 @@ function closeFind() {
   const range = h?.range;
   clearHits();
   findEl.hidden = true;
+  setReplaceShown(false);
   qnEl.textContent = '';
   if (ta) { ta.focus(); if (range) ta.setSelectionRange(range[0], range[1]); }
 }
@@ -2639,6 +2716,7 @@ async function runFind(keep = false) {
     found = markDom(f ? doc?.body : surface, q);
   }
   if (seq !== findSeq) return;
+  r1El.disabled = raEl.disabled = !ta;
   hits = found;
   hitIdx = hits.length ? (keep ? Math.min(Math.max(prev, 0), hits.length - 1) : 0) : -1;
   showHit(!keep);
@@ -2744,6 +2822,69 @@ $('#qp').onclick = () => step(-1);
 $('#qd').onclick = () => step(1);
 $('#qx').onclick = closeFind;
 
+// ---------- Ctrl+H: değiştir (düzenlenen md / txt notunda) ----------
+const repEl = $('#rep'), rqEl = $('#rq'), r1El = $('#r1'), raEl = $('#ra'), qrEl = $('#qr');
+
+function setReplaceShown(on) {
+  repEl.hidden = !on;
+  qrEl.setAttribute('aria-pressed', String(on));
+}
+
+async function openReplace() {
+  const note = focusedNote();
+  if (!note) return;
+  if (note.kind === 'md' && !note.editing) await toggleMode(note, focusedView());
+  if (!edOf()) { openFind(); return say('Değiştirme yalnız notlarda (md / txt) çalışır'); }
+  openFind();
+  setReplaceShown(true);
+  // aranacak metin zaten varsa (seçimden de gelmiş olabilir) doğrudan değiştirme kutusuna
+  if (qEl.value) { rqEl.focus(); rqEl.select(); }
+}
+
+function replaceOne() {
+  const ta = edOf();
+  if (!ta || !hits.length) return;
+  const [a, b] = (hits[hitIdx] || hits[0]).range;
+  const text = rqEl.value;
+  ta.replaceRange(a, b, text, a + text.length, a + text.length);
+  // hemen yeniden ara ve değiştirilenin ardından gelen eşleşmeye geç
+  clearTimeout(refindTimer);
+  const found = textFind(ta.value, low(qEl.value));
+  hits = found;
+  const next = found.findIndex(h => h.range[0] >= a + text.length);
+  hitIdx = found.length ? (next < 0 ? 0 : next) : -1;
+  showHit(true);
+}
+
+function replaceAll() {
+  const ta = edOf();
+  if (!ta || !hits.length) return;
+  const text = rqEl.value, n = hits.length;
+  // tek işlem: Ctrl+Z hepsini birden geri alır
+  ta.view.dispatch({
+    changes: hits.map(h => ({ from: h.range[0], to: h.range[1], insert: text })),
+    userEvent: 'input.replace.all',
+  });
+  clearTimeout(refindTimer);
+  runFind();
+  say(`${n} yer değiştirildi`);
+}
+
+qrEl.onclick = () => {
+  if (repEl.hidden) openReplace();
+  else { setReplaceShown(false); qEl.focus(); }
+};
+r1El.onclick = replaceOne;
+raEl.onclick = replaceAll;
+for (const b of [qrEl, r1El, raEl]) b.addEventListener('mousedown', ev => ev.preventDefault());
+rqEl.addEventListener('keydown', ev => {
+  if (ev.key !== 'Enter') return;
+  ev.preventDefault();
+  if (ev.ctrlKey || ev.metaKey) replaceAll();
+  else if (ev.shiftKey) step(-1);
+  else replaceOne();
+});
+
 // ---------- yakınlaştırma (Ctrl+tekerlek, Ctrl+ +/-/0) ----------
 let zoom = +store.get('zoom') || 1;
 
@@ -2809,6 +2950,7 @@ let gsSeq = 0, gsTimer = 0;
 
 function openGlobalSearch() {
   setSideCollapsed(false);
+  setOutlineShown(false);
   document.body.classList.add('gsearch');
   gsEl.hidden = false;
   const ta = edOf();
@@ -2826,26 +2968,63 @@ function closeGlobalSearch() {
   edOf()?.focus();
 }
 
-function hlSnippet(text, q) {
-  const l = low(text);
+// Sonuçtaki eşleşmeler Rust'tan UTF-16 konumlarıyla gelir.
+function markSnippet(text, marks) {
   let out = '', i = 0;
-  for (let j = l.indexOf(q); j >= 0 && q; j = l.indexOf(q, i)) {
-    out += esc(text.slice(i, j)) + '<mark>' + esc(text.slice(j, j + q.length)) + '</mark>';
-    i = j + q.length;
+  for (const [a, b] of marks) {
+    out += esc(text.slice(i, a)) + '<mark>' + esc(text.slice(a, b)) + '</mark>';
+    i = b;
   }
   return out + esc(text.slice(i));
 }
 
+// Sözdizimi: kelime kelime (hepsi aynı dosyada), "tam ifade", -hariç, yol:klasör, -yol:klasör,
+// ya da tüm sorgu /düzenli ifade/.
+function parseQuery(raw) {
+  const q = { terms: [], not: [], paths: [], notPaths: [], regex: null };
+  // /düzenli ifade/ diğer süzgeçlerle birlikte kullanılabilir (içinde boşluk olabilir)
+  const re = /(^|\s)\/((?:[^/\\\n]|\\.)+)\/(?=\s|$)/.exec(raw);
+  if (re) { q.regex = re[2]; raw = raw.slice(0, re.index) + ' ' + raw.slice(re.index + re[0].length); }
+  for (const tok of raw.match(/-?(?:yol:)?"[^"]*"?|\S+/gi) || []) {
+    const neg = tok.length > 1 && tok[0] === '-';
+    let x = neg ? tok.slice(1) : tok;
+    const isPath = /^yol:/i.test(x);
+    if (isPath) x = x.slice(4);
+    x = x.replace(/^"/, '').replace(/"$/, '');
+    if (!x) continue;
+    if (isPath) (neg ? q.notPaths : q.paths).push(low(x));
+    else (neg ? q.not : q.terms).push(x);
+  }
+  return q;
+}
+
+const relPath = p => p.startsWith(root + '/') ? p.slice(root.length + 1) : p;
+const SEARCH_TIP = '<span class="tip"><code>"tam ifade"</code> <code>-hariç</code> <code>yol:klasör</code> <code>/düzenli ifade/</code><br>Birden çok kelime: hepsi aynı dosyada geçmeli.</span>';
+let lastGlobal = { q: null, hits: [] };
+
 async function runGlobalSearch() {
   const seq = ++gsSeq;
   const raw = gqEl.value.trim();
-  if (!raw) { gresEl.replaceChildren(); ginfoEl.textContent = ''; return; }
+  if (!raw) { gresEl.replaceChildren(); ginfoEl.innerHTML = SEARCH_TIP; lastGlobal = { q: null, hits: [] }; return; }
   ginfoEl.textContent = 'Aranıyor…';
   // kaydedilmemiş değişiklikler de bulunsun
   await flush();
-  const res = await invoke('search_all', { paths: flat(), q: raw });
+  const pq = parseQuery(raw);
+  const paths = flat().filter(p => {
+    const r = low(relPath(p));
+    return pq.paths.every(x => r.includes(x)) && !pq.notPaths.some(x => r.includes(x));
+  });
+  let res;
+  try {
+    res = (pq.regex || pq.terms.length)
+      ? await invoke('search_all', { paths, terms: pq.terms, not: pq.not, regex: pq.regex })
+      : [];
+  } catch (e) {
+    if (seq === gsSeq) { gresEl.replaceChildren(); ginfoEl.textContent = String(e); }
+    return;
+  }
   if (seq !== gsSeq) return;
-  const q = low(raw);
+  lastGlobal = { q: pq, hits: res };
   const frag = document.createDocumentFragment();
   let last = null, files = 0;
   for (const h of res) {
@@ -2854,7 +3033,7 @@ async function runGlobalSearch() {
       const f = document.createElement('div');
       f.className = 'gfile';
       f.dataset.path = h.path;
-      const rel = h.path.startsWith(root + '/') ? h.path.slice(root.length + 1) : h.path;
+      const rel = relPath(h.path);
       const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
       f.innerHTML = esc(base(h.path)) + (dir ? ` <small>${esc(dir)}</small>` : '');
       f.title = h.path;
@@ -2864,19 +3043,96 @@ async function runGlobalSearch() {
     r.className = 'ghit';
     r.dataset.path = h.path;
     r.dataset.line = h.line;
-    r.innerHTML = `<span class="ln">${h.line}</span><span class="tx">${hlSnippet(h.text, q)}</span>`;
+    r.dataset.m = h.m;
+    r.innerHTML = `<span class="ln">${h.line}</span><span class="tx">${markSnippet(h.text, h.marks)}</span>`;
     frag.append(r);
   }
   gresEl.replaceChildren(frag);
   gresEl.scrollTop = 0;
-  ginfoEl.textContent = res.length
-    ? `${files} dosyada ${res.length}${res.length >= 1000 ? '+' : ''} sonuç`
-    : 'Sonuç yok';
+  if (res.length) ginfoEl.textContent = `${files} dosyada ${res.length}${res.length >= 1000 ? '+' : ''} sonuç`;
+  else if (!pq.regex && !pq.terms.length) ginfoEl.innerHTML = 'Aranacak kelime yok.' + SEARCH_TIP;
+  else ginfoEl.textContent = 'Sonuç yok';
 }
 
+// ---------- tüm dosyalarda değiştir ----------
+const grRow = $('#gr-row'), grqEl = $('#grq'), grToggle = $('#gr-toggle');
+const REPLACEABLE = new Set(['md', 'markdown', 'txt', '']);
+
+grToggle.onclick = () => {
+  grRow.hidden = !grRow.hidden;
+  grToggle.setAttribute('aria-pressed', String(!grRow.hidden));
+  (grRow.hidden ? gqEl : grqEl).focus();
+};
+
+// Bir metindeki eşleşmeleri değiştirir: [yeni metin, sayı]
+function replaceText(text, pq, rep) {
+  if (pq.regex) {
+    let n = 0;
+    const out = text.replace(new RegExp(pq.regex, 'giu'), (...m) => {
+      n++;
+      // $1, $& gibi grupları yerine koy
+      return rep.replace(/\$(\$|&|\d{1,2})/g, (all, g) => g === '$' ? '$' : g === '&' ? m[0] : (m[+g] ?? all));
+    });
+    return [out, n];
+  }
+  const ranges = textFind(text, low(pq.terms[0]));
+  let out = '', i = 0;
+  for (const { range: [a, b] } of ranges) { out += text.slice(i, a) + rep; i = b; }
+  return [out + text.slice(i), ranges.length];
+}
+
+async function replaceInFiles() {
+  const pq = lastGlobal.q;
+  if (!pq || !lastGlobal.hits.length) return say('Önce değiştirilecek metni ara');
+  if (pq.regex ? pq.terms.length : pq.terms.length !== 1) return say('Tüm dosyalarda değiştirme tek kelime, "tam ifade" ya da /düzenli ifade/ ile çalışır', 6000);
+  if (lastGlobal.hits.length >= 1000) return say('Sonuç çok fazla (1000+); aramayı daralt', 6000);
+  if (pq.regex) { try { new RegExp(pq.regex, 'giu'); } catch (e) { return say('Düzenli ifade: ' + e.message, 6000); } }
+  await flush();
+  const rep = grqEl.value;
+  const files = [...new Set(lastGlobal.hits.map(h => h.path))];
+  const skipped = files.filter(p => !REPLACEABLE.has(ext(p)));
+  const plan = [];
+  let total = 0;
+  for (const path of files) {
+    if (!REPLACEABLE.has(ext(path))) continue;
+    const open = paneNotes().find(n => n.path === path && n.ed);
+    let text;
+    try { text = open ? open.ed.value : await invoke('read_text', { path }); } catch { continue; }
+    const [next, n] = replaceText(text, pq, rep);
+    if (n && next !== text) { plan.push({ path, next, n }); total += n; }
+  }
+  if (!plan.length) return say('Değiştirilecek bir şey bulunamadı');
+  const what = pq.regex ? `/${esc(pq.regex)}/` : `“${esc(pq.terms[0])}”`;
+  const ok = await confirmBox(`${plan.length} dosyada ${total} ${what} eşleşmesi “${esc(rep)}” ile değiştirilsin mi?`
+    + (skipped.length ? `<br><small>${skipped.length} dosya (CSV / HTML) atlanacak.</small>` : '')
+    + '<br><small>Açık notlarda Ctrl+Z ile geri alınabilir.</small>', 'Değiştir');
+  if (!ok) return;
+  const failed = [];
+  for (const { path, next } of plan) {
+    const open = paneNotes().find(n => n.path === path && n.ed);
+    try {
+      if (open) {
+        // açık notta düzenleyiciden: geri alınabilir, otomatik kayıt yazar
+        open.ed.view.dispatch({ changes: { from: 0, to: open.ed.value.length, insert: next }, userEvent: 'input.replace.all' });
+      } else {
+        await invoke('write_text', { path, content: next });
+        for (const p of panes) for (const tab of p.tabs) if (tab.path === path) delete tab.editorState;
+      }
+    } catch (e) { failed.push(`${base(path)}: ${e}`); }
+  }
+  await flush();
+  say(failed.length ? 'Kaydedilemedi: ' + failed.join(' · ') : `${plan.length} dosyada ${total} yer değiştirildi`, failed.length ? 0 : 4000);
+  runGlobalSearch();
+}
+$('#gr-all').onclick = replaceInFiles;
+grqEl.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeGlobalSearch(); }
+  else if (ev.key === 'Enter') { ev.preventDefault(); replaceInFiles(); }
+});
+
 // Sonuca tıklayınca: dosyayı aç, Ctrl+F'yi aynı kelimeyle doldur, o satırdaki eşleşmeye git.
-async function openGlobalHit(path, line) {
-  const raw = gqEl.value.trim();
+async function openGlobalHit(path, line, m = '') {
+  const raw = m || gqEl.value.trim();
   await openFile(path);
   const note = focusedNote();
   if (note?.path !== path) return;
@@ -2911,7 +3167,7 @@ gqEl.addEventListener('keydown', ev => {
     ev.preventDefault();
     clearTimeout(gsTimer);
     const first = gresEl.querySelector('.ghit');
-    if (first) openGlobalHit(first.dataset.path, +first.dataset.line);
+    if (first) openGlobalHit(first.dataset.path, +first.dataset.line, first.dataset.m);
     else runGlobalSearch();
   }
 });
@@ -2919,8 +3175,253 @@ gresEl.addEventListener('click', ev => {
   const r = ev.target.closest('.ghit, .gfile');
   if (!r) return;
   for (const x of gresEl.querySelectorAll('.sel')) x.classList.remove('sel');
-  openGlobalHit(r.dataset.path, +r.dataset.line || 0);
+  openGlobalHit(r.dataset.path, +r.dataset.line || 0, r.dataset.m || lastGlobal.hits.find(h => h.path === r.dataset.path)?.m);
 });
+
+// ---------- ana hat (Ctrl+Shift+O) ----------
+const outlineEl = $('#outline'), olistEl = $('#olist'), olTitleEl = $('#ol-title'), outlineBtn = $('#outline-btn');
+let outlineHeads = [];      // [{ level, text, pos }]
+let outlineTimer = 0;
+
+// Markdown başlıkları (kod blokları atlanır). pos: satırın metindeki konumu.
+function headingsOf(text) {
+  const out = [];
+  let fence = null, pos = 0;
+  for (const line of text.split('\n')) {
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (f) {
+      if (!fence) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = null;
+    } else if (!fence) {
+      const h = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
+      if (h && h[2]) {
+        const label = h[2]
+          .replace(/!?\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (m, a, b) => b || a)
+          .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+          .replace(/==(?:\{[gyr]\})?|\*\*|__|~~|`/g, '')
+          .replace(/\*+/g, '');
+        out.push({ level: h[1].length, text: label.trim() || h[2], pos });
+      }
+    }
+    pos += line.length + 1;
+  }
+  return out;
+}
+
+function setOutlineShown(on) {
+  outlineEl.hidden = !on;
+  document.body.classList.toggle('outline', on);
+  outlineBtn.setAttribute('aria-pressed', String(on));
+  store.set('outline', on ? '1' : '0');
+  if (on) {
+    if (!gsEl.hidden) { ++gsSeq; gsEl.hidden = true; document.body.classList.remove('gsearch'); }
+    renderOutline();
+  }
+}
+
+function toggleOutline() {
+  const on = outlineEl.hidden || document.body.classList.contains('noside');
+  setSideCollapsed(false);
+  setOutlineShown(on);
+}
+
+function refreshOutline(delay = 0) {
+  if (outlineEl.hidden) return;
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(renderOutline, delay);
+}
+
+function renderOutline() {
+  if (outlineEl.hidden) return;
+  const note = focusedNote();
+  olistEl.replaceChildren();
+  outlineHeads = [];
+  olTitleEl.textContent = note ? base(note.path) : '';
+  if (!note || note.kind !== 'md' || note.text == null) {
+    olistEl.innerHTML = `<div class="ol-empty">${note ? 'Ana hat yalnız Markdown notlarında var.' : 'Açık not yok.'}</div>`;
+    return;
+  }
+  outlineHeads = headingsOf(note.ed ? note.ed.value : note.text.toString());
+  if (!outlineHeads.length) {
+    olistEl.innerHTML = '<div class="ol-empty">Bu notta başlık yok.<br>Satırı <b>#</b> ile başlat.</div>';
+    return;
+  }
+  const top = Math.min(...outlineHeads.map(h => h.level));
+  const frag = document.createDocumentFragment();
+  outlineHeads.forEach((h, i) => {
+    const d = document.createElement('div');
+    d.className = `ol-item l${h.level - top + 1}`;
+    d.style.paddingLeft = `${10 + (h.level - top) * 14}px`;
+    d.dataset.i = i;
+    d.textContent = h.text;
+    d.title = h.text;
+    frag.append(d);
+  });
+  olistEl.append(frag);
+  markOutline();
+}
+
+// imlecin içinde bulunduğu başlığı vurgula
+let markFrame = 0;
+function markOutline() {
+  if (outlineEl.hidden || markFrame) return;
+  markFrame = requestAnimationFrame(() => {
+    markFrame = 0;
+    const ta = edOf();
+    let cur = -1;
+    if (ta) { const at = ta.selectionStart; for (let i = 0; i < outlineHeads.length && outlineHeads[i].pos <= at; i++) cur = i; }
+    for (const el of olistEl.querySelectorAll('.ol-item.cur')) el.classList.remove('cur');
+    const el = olistEl.querySelector(`.ol-item[data-i="${cur}"]`);
+    if (el) { el.classList.add('cur'); el.scrollIntoView({ block: 'nearest' }); }
+  });
+}
+
+olistEl.addEventListener('click', ev => {
+  const item = ev.target.closest('.ol-item');
+  const h = item && outlineHeads[+item.dataset.i];
+  const note = focusedNote();
+  if (!h || !note) return;
+  if (note.ed) {
+    note.ed.revealPos(h.pos);
+    note.ed.focus();
+  } else {
+    // önizleme: sıradaki aynı numaralı başlık
+    const el = focusedView().querySelectorAll('.mdprev :is(h1, h2, h3, h4, h5, h6)')[+item.dataset.i];
+    el?.scrollIntoView({ block: 'start' });
+  }
+});
+outlineBtn.onclick = toggleOutline;
+
+function toggleFoldAll() {
+  const ta = edOf();
+  if (!ta || focusedNote()?.kind !== 'md') return say('Katlama yalnız Markdown notu düzenlenirken çalışır');
+  // en az bir katlı başlık varsa hepsini aç, yoksa hepsini katla
+  if (ta.view.dom.querySelector('.cm-fold-closed')) ta.unfoldAll(); else ta.foldAll();
+}
+
+// ---------- komut paleti (Ctrl+Shift+P) ----------
+const paletteEl = $('#palette'), pqEl = $('#pq'), plistEl = $('#plist');
+const inEditor = () => Boolean(edOf());
+const inMd = () => Boolean(edOf()) && focusedNote()?.kind === 'md';
+const hasFile = () => Boolean(focusedNote());
+const fmtCmd = (name, f, key = '', arg) => ({ group: 'Biçim', name, key, when: inEditor, run: () => FMT[f](edOf(), arg) });
+const COMMANDS = [
+  { name: 'Yeni not', key: 'Ctrl+N', run: () => newNote() },
+  { name: 'Yeni klasör', run: () => newDir() },
+  { name: 'Dosya ara', key: 'Ctrl+P', run: () => { setSideCollapsed(false); filterEl.focus(); filterEl.select(); } },
+  { name: 'Bu dosyada ara', key: 'Ctrl+F', when: hasFile, run: openFind },
+  { name: 'Bul ve değiştir', key: 'Ctrl+H', when: hasFile, run: openReplace },
+  { name: 'Tüm dosyalarda ara', key: 'Ctrl+Shift+F', run: openGlobalSearch },
+  { name: 'Tüm dosyalarda değiştir', run: () => { openGlobalSearch(); if (grRow.hidden) grToggle.click(); } },
+  { name: 'Ana hat', key: 'Ctrl+Shift+O', run: toggleOutline },
+  { name: 'Düzenle / önizle', key: 'Ctrl+E', when: () => focusedNote()?.kind === 'md', run: () => toggleMode() },
+  { name: 'Kenar çubuğunu aç / kapat', key: 'Ctrl+\\', run: () => setSideCollapsed(!document.body.classList.contains('noside')) },
+  { group: 'Katlama', name: 'Bu başlığı katla / aç', when: inMd, run: () => edOf().toggleFold() },
+  { group: 'Katlama', name: 'Tüm başlıkları katla', when: inMd, run: () => edOf().foldAll() },
+  { group: 'Katlama', name: 'Tüm başlıkları aç', when: inMd, run: () => edOf().unfoldAll() },
+  fmtCmd('Kalın', 'bold', 'Ctrl+B'),
+  fmtCmd('İtalik', 'italic', 'Ctrl+I'),
+  fmtCmd('Üstü çizili', 'strike', 'Ctrl+Shift+S'),
+  fmtCmd('Sarı vurgu', 'highlight', 'Ctrl+Shift+H'),
+  fmtCmd('Yeşil vurgu', 'highlight', '', 'g'),
+  fmtCmd('Kırmızı vurgu', 'highlight', '', 'r'),
+  fmtCmd('Satır içi kod', 'code', 'Ctrl+`'),
+  fmtCmd('Başlık', 'heading', 'Ctrl+Shift+B'),
+  fmtCmd('Madde listesi', 'ul', 'Ctrl+Shift+8'),
+  fmtCmd('Numaralı liste', 'ol', 'Ctrl+Shift+7'),
+  fmtCmd('Görev listesi', 'task', 'Ctrl+Shift+9'),
+  fmtCmd('Alıntı', 'quote'),
+  fmtCmd('Not kutusu', 'callout'),
+  fmtCmd('Kod bloğu', 'codeblock', 'Ctrl+Shift+K'),
+  fmtCmd('Bağlantı', 'link', 'Ctrl+K'),
+  fmtCmd('Tablo', 'table'),
+  fmtCmd('Ayırıcı çizgi', 'hr'),
+  { group: 'Görünüm', name: 'Tek panel', run: () => setLayout('single') },
+  { group: 'Görünüm', name: 'Yan yana böl', run: () => setLayout('side') },
+  { group: 'Görünüm', name: 'Alt alta böl', run: () => setLayout('stack') },
+  { group: 'Görünüm', name: '2×2 görünüm', run: () => setLayout('quad') },
+  { group: 'Görünüm', name: 'Yakınlaştır', key: 'Ctrl++', run: () => setZoom(zoom * 1.1) },
+  { group: 'Görünüm', name: 'Uzaklaştır', key: 'Ctrl+-', run: () => setZoom(zoom / 1.1) },
+  { group: 'Görünüm', name: 'Yakınlığı sıfırla', key: 'Ctrl+0', run: () => setZoom(1) },
+  { group: 'Sekme', name: 'Sekmeyi kapat', key: 'Ctrl+W', when: hasFile, run: () => closePaneTab(focusedPane(), focusedPane().active) },
+  { group: 'Sekme', name: 'Sonraki sekme', key: 'Ctrl+Tab', run: () => cycleTab(1) },
+  { group: 'Sekme', name: 'Önceki sekme', key: 'Ctrl+Shift+Tab', run: () => cycleTab(-1) },
+  { group: 'Dosya', name: 'Yeniden adlandır', key: 'F2', when: hasFile, run: () => renameSelected(focusedNote().path) },
+  { group: 'Dosya', name: 'Sil (çöp kutusuna)', when: hasFile, run: () => trashSelected(focusedNote().path) },
+  { group: 'Dosya', name: 'Yolu kopyala', when: hasFile, run: () => copyText(focusedNote().path, 'Yol kopyalandı') },
+  { group: 'Dosya', name: 'Silineni geri al', run: () => undoTrash(false) },
+  { group: 'Dosya', name: 'Not klasörünü değiştir', run: () => $('#vault').click() },
+];
+const recentCmds = JSON.parse(store.get('recentCmds') || '[]');
+let paletteItems = [], paletteSel = 0, paletteBack = null;
+
+function openPalette() {
+  hideFmt();
+  paletteBack = document.activeElement;
+  paletteEl.hidden = false;
+  pqEl.value = '';
+  renderPalette();
+  pqEl.focus();
+}
+
+function closePalette(restore = true) {
+  paletteEl.hidden = true;
+  if (restore && paletteBack?.isConnected) paletteBack.focus();
+}
+
+function renderPalette() {
+  const words = low(pqEl.value).split(/\s+/).filter(Boolean);
+  const label = c => (c.group ? c.group + ': ' : '') + c.name;
+  paletteItems = COMMANDS.filter(c => (!c.when || c.when()) && words.every(w => low(label(c)).includes(w)));
+  // son kullanılanlar üstte
+  const rank = c => { const i = recentCmds.indexOf(label(c)); return i < 0 ? 99 : i; };
+  if (!words.length) paletteItems.sort((a, b) => rank(a) - rank(b));
+  paletteSel = 0;
+  plistEl.replaceChildren(...paletteItems.map((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'pitem' + (i === 0 ? ' sel' : '');
+    d.dataset.i = i;
+    d.setAttribute('role', 'option');
+    let name = esc(c.name);
+    for (const w of words) {
+      const at = low(c.name).indexOf(w);
+      if (at >= 0) { name = esc(c.name.slice(0, at)) + '<mark>' + esc(c.name.slice(at, at + w.length)) + '</mark>' + esc(c.name.slice(at + w.length)); break; }
+    }
+    d.innerHTML = `<span class="pn">${c.group ? `<small>${esc(c.group)}</small>` : ''}${name}</span>${c.key ? `<kbd>${esc(c.key)}</kbd>` : ''}`;
+    return d;
+  }));
+  if (!paletteItems.length) plistEl.innerHTML = '<div class="pempty">Komut yok</div>';
+}
+
+function movePalette(d) {
+  if (!paletteItems.length) return;
+  plistEl.children[paletteSel]?.classList.remove('sel');
+  paletteSel = (paletteSel + d + paletteItems.length) % paletteItems.length;
+  const el = plistEl.children[paletteSel];
+  el.classList.add('sel');
+  el.scrollIntoView({ block: 'nearest' });
+}
+
+function runPalette(i = paletteSel) {
+  const c = paletteItems[i];
+  if (!c) return;
+  const name = (c.group ? c.group + ': ' : '') + c.name;
+  recentCmds.splice(0, recentCmds.length, name, ...recentCmds.filter(x => x !== name).slice(0, 9));
+  store.set('recentCmds', JSON.stringify(recentCmds));
+  closePalette();
+  Promise.resolve().then(c.run).catch(e => say(String(e), 0));
+}
+
+pqEl.addEventListener('input', renderPalette);
+pqEl.addEventListener('keydown', ev => {
+  if (ev.key === 'ArrowDown') { ev.preventDefault(); movePalette(1); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); movePalette(-1); }
+  else if (ev.key === 'Enter') { ev.preventDefault(); runPalette(); }
+  else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closePalette(); }
+});
+pqEl.addEventListener('blur', () => setTimeout(() => { if (!paletteEl.contains(document.activeElement)) closePalette(false); }, 0));
+plistEl.addEventListener('mousedown', ev => ev.preventDefault());
+plistEl.addEventListener('click', ev => { const it = ev.target.closest('.pitem'); if (it) runPalette(+it.dataset.i); });
 
 // ---------- orta tuşla yapıştırmayı kapat ----------
 // Linux'ta tekerleğe basınca seçili metin yapıştırılıyor; yanlışlıkla olmasın.
@@ -2977,6 +3478,9 @@ document.addEventListener('keydown', ev => {
   const k = ev.key.toLowerCase();
   const typing = ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT' || ev.target.isContentEditable;
   if (mod && ev.shiftKey && k === 'f') { ev.preventDefault(); openGlobalSearch(); }
+  else if (mod && ev.shiftKey && k === 'p') { ev.preventDefault(); if (paletteEl.hidden) openPalette(); else closePalette(); }
+  else if (mod && ev.shiftKey && k === 'o') { ev.preventDefault(); toggleOutline(); }
+  else if (mod && !ev.shiftKey && k === 'h' && !ev.defaultPrevented) { ev.preventDefault(); openReplace(); }
   else if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
   else if (ev.key === 'Escape' && !fmtEl.hidden) hideFmt();
   else if (ev.key === 'Escape' && !findEl.hidden && !ev.defaultPrevented) closeFind();
@@ -2985,7 +3489,7 @@ document.addEventListener('keydown', ev => {
   else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); filterEl.focus(); filterEl.select(); }
   else if (mod && ev.key === '\\') { ev.preventDefault(); setSideCollapsed(!document.body.classList.contains('noside')); }
   else if (mod && k === 's') { ev.preventDefault(); flush(); }
-  else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); copyEntry(); }
+  else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace') && !String(getSelection())) { ev.preventDefault(); copyEntry(); }
   else if (mod && k === 'v' && !typing && !ev.target.closest?.('#workspace')) { ev.preventDefault(); pasteEntry(); }
   else if (mod && k === 'z' && !ev.shiftKey && !typing && !ev.target.isContentEditable && !ev.target.closest?.('.cm-editor') && !ev.target.closest?.('.sheet-body')) { ev.preventDefault(); undoTrash(true); }
   else if (mod && k === 'w') { ev.preventDefault(); closePaneTab(focusedPane(), focusedPane().active); }
@@ -3038,4 +3542,5 @@ T.window.getCurrentWindow().onCloseRequested(async ev => {
   }
   setLayout(savedLayout);
   savePaneTabs();
+  if (store.get('outline') === '1') setOutlineShown(true);
 })();

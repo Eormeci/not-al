@@ -28,8 +28,8 @@ const MAX_ROWS: usize = 5000;
 
 const WELCOME: &str = "# Hoş geldin\n\nYeni notlar varsayılan olarak `.txt` dosyasıdır. Markdown notu için dosya adını `.md` ile bitir.\n\n\
 - **Ctrl+N** yeni not, **Ctrl+E** düzenle / önizle, **Ctrl+P** dosya ara, **Ctrl+\\\\** kenar çubuğu\n\
-- **Ctrl+F** bu notta ara, **Ctrl+Shift+F** tüm notlarda ara\n\
-- Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+H** başlık; diğer biçimler ve ekranı bölme sağ tık menüsünde\n\
+- **Ctrl+F** bu notta ara, **Ctrl+H** bul ve değiştir, **Ctrl+Shift+F** tüm notlarda ara, **Ctrl+Shift+P** komutlar\n\
+- Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+Shift+B** başlık; diğer biçimler ve ekranı bölme sağ tık menüsünde\n\
 - Resmi yapıştır (Ctrl+V) ya da sürükle-bırak → `ekler/` klasörüne kaydedilir\n\
 - PDF, Word, Excel, CSV, HTML, TXT dosyalarını pencereye sürükle → klasöre kopyalanır ve açılır\n\
 - `[[Başka not]]` yazarak notlar arası bağlantı kur\n\
@@ -1099,6 +1099,10 @@ struct Hit {
     path: String,
     line: usize,
     text: String,
+    /// `text` içindeki eşleşmeler, UTF-16 konumlarıyla (JS dizesi gibi)
+    marks: Vec<[usize; 2]>,
+    /// satırdaki ilk eşleşmenin kendisi (Ctrl+F'ye bu yazılır)
+    m: String,
 }
 
 // Büyük/küçük harf ve noktalı/noktasız i farkı yok sayılır: I, ı, İ, i → i
@@ -1109,44 +1113,133 @@ fn fold(c: char) -> char {
         _ => c.to_lowercase().next().unwrap_or(c),
     }
 }
+fn fold_str(x: &str) -> String {
+    x.chars().map(fold).collect()
+}
 
+// Okunan metin ve katlanmış hali, dosya değişene kadar (boyut + mtime) bellekte.
+// Her tuş vuruşunda bütün kasa diskten yeniden okunmaz.
+struct Cached {
+    stamp: (std::time::SystemTime, u64),
+    text: std::sync::Arc<str>,
+    folded: std::sync::Arc<str>,
+}
+static TEXT_CACHE: LazyLock<Mutex<HashMap<String, Cached>>> = LazyLock::new(Default::default);
+
+fn cached_text(path: &str) -> Option<(std::sync::Arc<str>, std::sync::Arc<str>)> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > 20_000_000 {
+        return None;
+    }
+    let stamp = (meta.modified().ok()?, meta.len());
+    if let Some(c) = TEXT_CACHE.lock().ok()?.get(path) {
+        if c.stamp == stamp {
+            return Some((c.text.clone(), c.folded.clone()));
+        }
+    }
+    let text: std::sync::Arc<str> = decode(fs::read(path).ok()?).0.into();
+    let folded: std::sync::Arc<str> = fold_str(&text).into();
+    TEXT_CACHE
+        .lock()
+        .ok()?
+        .insert(path.to_string(), Cached { stamp, text: text.clone(), folded: folded.clone() });
+    Some((text, folded))
+}
+
+/// `terms`: dosyada hepsi geçmeli (VE); satırda herhangi biri işaretlenir.
+/// `not`: bunlardan biri geçen dosya elenir. `regex` de verilirse dosya ona da uymalı.
 #[tauri::command]
-async fn search_all(paths: Vec<String>, q: String) -> Vec<Hit> {
+async fn search_all(paths: Vec<String>, terms: Vec<String>, not: Vec<String>, regex: Option<String>) -> R<Vec<Hit>> {
     const TEXT: &[&str] = &["md", "markdown", "txt", "csv", "html", "htm", ""];
     const MAX_HITS: usize = 1000;
     const PER_FILE: usize = 50;
-    let q: Vec<char> = q.chars().map(fold).collect();
+    let terms: Vec<String> = terms.iter().map(|t| fold_str(t)).filter(|t| !t.is_empty()).collect();
+    let not: Vec<String> = not.iter().map(|t| fold_str(t)).filter(|t| !t.is_empty()).collect();
+    let re = match &regex {
+        Some(r) => Some(
+            regex::RegexBuilder::new(r)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|x| format!("Geçersiz düzenli ifade: {x}"))?,
+        ),
+        None => None,
+    };
     let mut out = Vec::new();
-    if q.is_empty() {
-        return out;
+    if re.is_none() && terms.is_empty() {
+        return Ok(out);
     }
     for path in paths {
         let ext = Path::new(&path).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !TEXT.contains(&ext.as_str()) {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        if bytes.len() > 20_000_000 {
+        let Some((text, folded)) = cached_text(&path) else { continue };
+        if not.iter().any(|t| folded.contains(t.as_str())) {
             continue;
         }
-        let text = decode(bytes).0;
+        if !terms.iter().all(|t| folded.contains(t.as_str())) || re.as_ref().is_some_and(|re| !re.is_match(&text)) {
+            continue;
+        }
         let mut n = 0;
-        for (i, line) in text.lines().enumerate() {
+        for (i, (line, fline)) in text.lines().zip(folded.lines()).enumerate() {
+            // eşleşmeler: karakter konumu (başlangıç, bitiş)
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            if let Some(re) = &re {
+                for m in re.find_iter(line) {
+                    if m.start() == m.end() {
+                        continue;
+                    }
+                    let a = line[..m.start()].chars().count();
+                    found.push((a, a + m.as_str().chars().count()));
+                }
+            }
+            {
+                for t in &terms {
+                    let len = t.chars().count();
+                    for (b, _) in fline.match_indices(t.as_str()) {
+                        let a = fline[..b].chars().count();
+                        found.push((a, a + len));
+                    }
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            found.sort();
             let chars: Vec<char> = line.chars().collect();
-            let low: Vec<char> = chars.iter().map(|&c| fold(c)).collect();
-            let Some(at) = low.windows(q.len()).position(|w| w == q.as_slice()) else { continue };
+            let (at, at_end) = found[0];
             // eşleşme çevresinden kısa bir parça
             let from = at.saturating_sub(40);
-            let to = (at + q.len() + 80).min(chars.len());
-            let mut snip: String = chars[from..to].iter().collect();
-            snip = snip.trim().to_string();
+            let to = (at_end + 80).min(chars.len());
+            let mut a = from;
+            while a < to && chars[a].is_whitespace() {
+                a += 1;
+            }
+            let mut b = to;
+            while b > a && chars[b - 1].is_whitespace() {
+                b -= 1;
+            }
+            let lead = usize::from(from > 0);
+            let u16 = |x: usize| lead + chars[a..x].iter().map(|c| c.len_utf16()).sum::<usize>();
+            let mut marks = Vec::new();
+            let mut last = a;
+            for &(s0, e0) in &found {
+                let (s0, e0) = (s0.clamp(last, b), e0.clamp(a, b));
+                if s0 < e0 {
+                    marks.push([u16(s0), u16(e0)]);
+                    last = e0;
+                }
+            }
+            let mut snip: String = chars[a..b].iter().collect();
             if from > 0 {
                 snip.insert(0, '…');
             }
             if to < chars.len() {
                 snip.push('…');
             }
-            out.push(Hit { path: path.clone(), line: i + 1, text: snip });
+            let m = chars[at..at_end].iter().collect();
+            out.push(Hit { path: path.clone(), line: i + 1, text: snip, marks, m });
             n += 1;
             if n >= PER_FILE || out.len() >= MAX_HITS {
                 break;
@@ -1156,7 +1249,7 @@ async fn search_all(paths: Vec<String>, q: String) -> Vec<Hit> {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn main() {

@@ -17,13 +17,18 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 ## Özellikler
 
 - **Canlı önizlemeli Markdown:** sözdizimi yalnızca imlecin olduğu satırda görünür; başlıklar, listeler, görev kutucukları, resimler ve `[[wiki]]` bağlantıları yazarken biçimlenir. Kod bloklarında `bash`, `python`, `java`, `js`/`ts`, `json`, `html`/`css`, `sql`, `c`/`cpp`, `rust` ve `yaml` renklendirilir; imleç bloktan çıkınca ``` çitleri gizlenir.
-- **Biçimlendirme menüsü:** metne sağ tık ile kalın, italik, üstü çizili, vurgu (`==vurgu==`), kod, liste, tablo ve pano işlemleri. Seçim yokken sağ tıklanan kelime otomatik seçilir.
+- **Biçimlendirme menüsü:** metne sağ tık ile kalın, italik, üstü çizili, sarı / yeşil / kırmızı vurgu (`==vurgu==`, `=={g}vurgu==`, `=={r}vurgu==`), kod, liste, tablo ve pano işlemleri. Seçim yokken sağ tıklanan kelime otomatik seçilir.
 - **Otomatik kayıt:** `.md` ve `.txt` dosyaları doğrudan düzenleyicide açılır, kaydetmeye gerek yok.
 - **Okuma görünümü:** `Ctrl+E` ile salt okunur önizleme.
 - **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML ve resimler. CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
 - **Sekmeler**, dosya ağacı, sürükle-bırak ile ekler (`ekler/` klasörüne kaydedilir).
 - **Bölünmüş görünüm:** paneli yan yana, alt alta ya da 2×2 (dört panel) olarak aç; her panelin kendi sekmeleri vardır. Aradaki çizgiyi sürükleyerek boyutları ayarla, çift tıklayarak eşitle. Sekme çubuğuna sağ tık → **Düzen**.
 - **Arama:** `Ctrl+P` ile dosya, `Ctrl+F` ile not içinde arama (PDF dahil).
+- **Bul ve değiştir:** `Ctrl+H` ile notta tek tek ya da hepsini değiştir (tek `Ctrl+Z` ile geri alınır).
+- **Tüm dosyalarda arama:** `Ctrl+Shift+F`. Birden çok kelime (hepsi aynı dosyada), `"tam ifade"`, `-hariç`, `yol:klasör` ve `/düzenli ifade/` desteklenir; ⇄ ile bulunan her yerde değiştirilebilir.
+- **Ana hat:** `Ctrl+Shift+O` ile notun başlıkları kenar çubuğunda; tıklayınca başlığa gider.
+- **Başlık katlama:** başlığın solundaki ▾ ile bölümü katla; sağ tık → *Başlıkları katla / aç*.
+- **Komut paleti:** `Ctrl+Shift+P` ile tüm komutlar ve kısayolları.
 - **Yakınlaştırma:** `Ctrl+tekerlek`.
 - **Çöp kutusu:** silinen dosyalar kasa içindeki `.cop/` klasörüne taşınır.
 
