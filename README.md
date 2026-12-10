@@ -20,7 +20,7 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 - **Biçimlendirme menüsü:** metne sağ tık ile kalın, italik, üstü çizili, sarı / yeşil / kırmızı vurgu (`==vurgu==`, `=={g}vurgu==`, `=={r}vurgu==`), kod, liste, tablo ve pano işlemleri. Seçim yokken sağ tıklanan kelime otomatik seçilir.
 - **Otomatik kayıt:** `.md` ve `.txt` dosyaları doğrudan düzenleyicide açılır, kaydetmeye gerek yok.
 - **Okuma görünümü:** `Ctrl+E` ile salt okunur önizleme.
-- **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML ve resimler. CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
+- **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML, resimler ve videolar (MP4, WebM, MKV, MOV…). CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
 - **Sekmeler**, dosya ağacı, sürükle-bırak ile ekler (`ekler/` klasörüne kaydedilir).
 - **Bölünmüş görünüm:** paneli yan yana, alt alta ya da 2×2 (dört panel) olarak aç; her panelin kendi sekmeleri vardır. Aradaki çizgiyi sürükleyerek boyutları ayarla, çift tıklayarak eşitle. Sekme çubuğuna sağ tık → **Düzen**.
 - **Arama:** `Ctrl+P` ile dosya, `Ctrl+F` ile not içinde arama (PDF dahil).

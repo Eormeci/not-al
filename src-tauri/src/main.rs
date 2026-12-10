@@ -23,6 +23,7 @@ fn s(p: &Path) -> String {
 const EXTS: &[&str] = &[
     "md", "markdown", "txt", "pdf", "docx", "xlsx", "xls", "xlsm", "ods", "csv", "html", "htm",
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp",
+    "mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "mpg", "mpeg", "3gp",
 ];
 const MAX_ROWS: usize = 5000;
 
@@ -31,7 +32,7 @@ const WELCOME: &str = "# Hoş geldin\n\nYeni notlar varsayılan olarak `.txt` do
 - **Ctrl+F** bu notta ara, **Ctrl+H** bul ve değiştir, **Ctrl+Shift+F** tüm notlarda ara, **Ctrl+Shift+P** komutlar\n\
 - Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+Shift+B** başlık; diğer biçimler ve ekranı bölme sağ tık menüsünde\n\
 - Resmi yapıştır (Ctrl+V) ya da sürükle-bırak → `ekler/` klasörüne kaydedilir\n\
-- PDF, Word, Excel, CSV, HTML, TXT dosyalarını pencereye sürükle → klasöre kopyalanır ve açılır\n\
+- PDF, Word, Excel, CSV, HTML, TXT ve video (MP4, WebM…) dosyalarını pencereye sürükle → klasöre kopyalanır ve açılır\n\
 - `[[Başka not]]` yazarak notlar arası bağlantı kur\n\
 - Seçili dosyada **F2** yeniden adlandır, **Delete** sil (`.cop` klasörüne taşınır, **Ctrl+Z** geri alır)\n";
 

@@ -141,6 +141,9 @@ body.col-dragging, body.col-dragging * { cursor: col-resize !important; user-sel
 .phit.cur { background: rgba(255, 152, 0, .6); }
 .view.img { display: grid; place-items: center; padding: 20px; }
 .view.img img { max-width: 100%; max-height: 100%; }
+.view.video { display: grid; place-items: center; gap: 10px; padding: 20px; background: #000; }
+.view.video video { max-width: 100%; max-height: 100%; background: #000; }
+.view.video .video-error { color: #ddd; margin: 0; }
 .view.html iframe { width: 100%; height: 100%; border: 0; background: #fff; display: block; }
 
 /* sağ tık menüsü */
@@ -335,6 +338,7 @@ mark.hit.cur { background: rgba(255, 152, 0, .75); }
 .tree-icon[data-kind="csv"], .tree-icon[data-kind="sheet"] { --file-color: #26724f; }
 .tree-icon[data-kind="html"] { --file-color: #974c21; }
 .tree-icon[data-kind="img"] { --file-color: #176978; }
+.tree-icon[data-kind="video"] { --file-color: #a34b12; }
 
 #side.dragging, #side.dragging .row { cursor: grabbing; }
 #tree .drag-source { opacity: .5; }

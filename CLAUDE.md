@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-"Not Al" is a minimal, Obsidian-style note app for Linux. It is built with Tauri 2: a Rust backend and a vanilla-JS frontend running in WebKitGTK. It opens and edits Markdown and TXT. It can also read PDF, DOCX, XLSX/XLS/ODS, CSV, HTML and images. The UI is light-theme only, and the UI text is in Turkish.
+"Not Al" is a minimal, Obsidian-style note app for Linux. It is built with Tauri 2: a Rust backend and a vanilla-JS frontend running in WebKitGTK. It opens and edits Markdown and TXT. It can also read PDF, DOCX, XLSX/XLS/ODS, CSV, HTML, images and videos. The UI is light-theme only, and the UI text is in Turkish.
 
 ## Commands
 
@@ -35,6 +35,7 @@ All backend code is in this single file, and every command is async. File-system
   - `read_sheet` uses calamine and is capped at 5000 rows.
   - `render_md` uses pulldown-cmark and is used only for preview mode.
 - **`read_bytes`** returns a raw `ipc::Response`; it is used for PDFs.
+- **Videos** (MP4, WebM, MKV, MOV…) are listed in the tree and played with a native `<video controls>` element; the file itself is streamed through the asset protocol, not read into the frontend.
 - **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles, errors if the root is missing, and follows symlinked folders (the user's vault has some) but enters each real folder only once.
 - **`read_text` / `write_text`** keep a path → format registry: non-UTF-8 files are read as Windows-1254 and written back in it, CRLF files get CRLF back. Writes are atomic (temp file + rename). rename/move/trash/restore move registry entries.
 - **`save_attachment` / `import_file`** write into an `ekler/` folder next to the note.
@@ -48,7 +49,7 @@ All backend code is in this single file, and every command is async. File-system
   - It uses `window.__TAURI__` (`withGlobalTauri`) and has no framework.
   - It imports the vendored pdf.js and `ui/vendor/editor.js`.
   - It loads `index.html` directly, so nothing is bundled except the editor.
-- **Rendering** is dispatched through a `RENDER[kind]` table. Supported kinds are md, txt, html, img, docx, csv, sheet and pdf.
+- **Rendering** is dispatched through a `RENDER[kind]` table. Supported kinds are md, txt, html, img, video, docx, csv, sheet and pdf.
   - `showFile(tab)` tears down the previous view: it queues pending saves and disposes of PDF rendering and the editor view. Open text tabs keep their CodeMirror state (cursor, undo history) until closed; it is reused only while the file's text is unchanged.
   - csv and sheet share `showSheets`, which renders a `table.grid`. `enableColumnResize` adds a drag grip to the first row: the first drag freezes measured widths into a `<colgroup>` with `table-layout: fixed`, double-click returns to auto layout.
   - CSV is parsed into a `csvDoc` (separator, EOL, BOM, trailing newline); untouched rows are written back verbatim and a no-op edit does not save. Both panes share one `csvDoc` when the same CSV is open twice.

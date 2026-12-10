@@ -32,10 +32,12 @@ const KIND = {
   md: 'md', markdown: 'md', txt: 'txt', pdf: 'pdf', docx: 'docx', csv: 'csv',
   xlsx: 'sheet', xls: 'sheet', xlsm: 'sheet', ods: 'sheet', html: 'html', htm: 'html',
   png: 'img', jpg: 'img', jpeg: 'img', gif: 'img', webp: 'img', svg: 'img', bmp: 'img',
+  mp4: 'video', m4v: 'video', webm: 'video', mkv: 'video', mov: 'video', avi: 'video',
+  ogv: 'video', wmv: 'video', flv: 'video', mpg: 'video', mpeg: 'video', '3gp': 'video',
 };
 const FILE_ICONS = {
   md: 'M', txt: 'T', pdf: 'P', docx: 'W',
-  csv: 'C', sheet: 'E', html: 'H', img: 'I',
+  csv: 'C', sheet: 'E', html: 'H', img: 'I', video: 'V',
 };
 const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 
@@ -839,8 +841,8 @@ for (const p of panes) {
   });
   p.viewEl.addEventListener('contextmenu', ev => {
     if (ev.defaultPrevented) return;
-    // okunur içerik (önizleme, docx, pdf, resim): tarayıcının kendi menüsü açılsın
-    if (ev.target.closest?.('.doc, .pdf, .img, iframe') || String(getSelection())) return;
+    // okunur içerik (önizleme, docx, pdf, resim, video): tarayıcının kendi menüsü açılsın
+    if (ev.target.closest?.('.doc, .pdf, .img, iframe, video') || String(getSelection())) return;
     ev.preventDefault();
     showFmt(ev.clientX, ev.clientY, true);
   });
@@ -1041,6 +1043,25 @@ const RENDER = {
     const i = document.createElement('img');
     i.src = fileSrc(path);
     surface.append(i);
+  },
+
+  async video(path, _token, _note = focusedNote(), surface = focusedView()) {
+    const v = document.createElement('video');
+    v.src = fileSrc(path);
+    v.controls = true;
+    v.preload = 'metadata';
+    v.playsInline = true;
+    v.title = base(path);
+    // Kodek yoksa (GStreamer eklentileri eksik) WebKit boş bir oynatıcı gösterir:
+    // sebebini yaz, dosya yine de listede ve oynatıcıda kalsın.
+    v.addEventListener('error', () => {
+      if (!v.isConnected || surface.querySelector('.video-error')) return;
+      const p = document.createElement('p');
+      p.className = 'empty video-error';
+      p.textContent = 'Bu video oynatılamadı; biçim ya da kodek (GStreamer) eksik olabilir.';
+      surface.append(p);
+    });
+    surface.append(v);
   },
 
   async docx(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {

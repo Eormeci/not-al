@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-"Not Al" is a minimal, Obsidian-style note app for Linux. It is built with Tauri 2: a Rust backend and a vanilla-JS frontend running in WebKitGTK. It opens and edits Markdown and TXT. It can also read PDF, DOCX, XLSX/XLS/ODS, CSV, HTML and images. The UI is light-theme only, and the UI text is in Turkish.
+"Not Al" is a minimal, Obsidian-style note app for Linux. It is built with Tauri 2: a Rust backend and a vanilla-JS frontend running in WebKitGTK. It opens and edits Markdown and TXT. It can also read PDF, DOCX, XLSX/XLS/ODS, CSV, HTML, images and videos. The UI is light-theme only, and the UI text is in Turkish.
 
 ## Commands
 
@@ -35,6 +35,7 @@ All backend code is in this single file, and every command is async. File-system
   - `read_sheet` uses calamine and is capped at 5000 rows.
   - `render_md` uses pulldown-cmark and is used only for preview mode.
 - **`read_bytes`** returns a raw `ipc::Response`; it is used for PDFs.
+- **Videos** (MP4, WebM, MKV, MOV…) are listed in the tree and played with a native `<video controls>` element; the file itself is streamed through the asset protocol, not read into the frontend.
 - **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles, errors if the root is missing, and follows symlinked folders (the user's vault has some) but enters each real folder only once.
 - **`read_text` / `write_text`** keep a path → format registry: non-UTF-8 files are read as Windows-1254 and written back in it, CRLF files get CRLF back. Writes are atomic (temp file + rename). rename/move/trash/restore move registry entries.
 - **`save_attachment` / `import_file`** write into an `ekler/` folder next to the note.
