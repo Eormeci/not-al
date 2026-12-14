@@ -3,7 +3,8 @@
 import { EditorState, StateField, StateEffect, Prec, Transaction, Facet } from '@codemirror/state';
 import { EditorView, ViewPlugin, Decoration, WidgetType, keymap } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { markdown, markdownLanguage, markdownKeymap } from '@codemirror/lang-markdown';
+import { markdownKeymap } from '@codemirror/lang-markdown';
+import { noteMarkdown } from './markdown.js';
 import { syntaxTree, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage,
   codeFolding, foldable, foldEffect, unfoldEffect, foldedRanges, foldAll, unfoldAll } from '@codemirror/language';
 import { javascript } from '@codemirror/lang-javascript';
@@ -872,7 +873,10 @@ const headingFold = [
 const theme = EditorView.theme({
   '&': { height: '100%', fontSize: 'calc(16px * var(--z, 1))', backgroundColor: 'var(--bg)' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': { fontFamily: 'inherit', lineHeight: '1.7', overflow: 'auto' },
+  // Not kaydırılabilir hale geldiği an metin kaymasın ve rengi değişmesin: çubuğun yeri hep
+  // ayrılı, kaydırıcı da baştan kendi katmanında (WebKitGTK aksi halde o an katmana alıp
+  // yazıyı farklı, daha koyu çiziyor).
+  '.cm-scroller': { fontFamily: 'inherit', lineHeight: '1.7', overflow: 'auto', scrollbarGutter: 'stable', willChange: 'transform' },
   '.cm-content': { maxWidth: '1200px', margin: '0 auto', padding: '28px 24px 45vh', caretColor: 'var(--fg)' },
   '.cm-line': { padding: '0' },
   '.cm-cursor': { borderLeftColor: 'var(--fg)', borderLeftWidth: '2px' },
@@ -906,7 +910,7 @@ export function createEditor(parent, opts) {
     }),
   ];
   if (opts.md) {
-    ext.push(markdown({ base: markdownLanguage, codeLanguages, extensions: [{ remove: ['SetextHeading'] }] }), syntaxHighlighting(style), livePreview(opts), headingFold);
+    ext.push(noteMarkdown({ codeLanguages }), syntaxHighlighting(style), livePreview(opts), headingFold);
   }
   const view = new EditorView({ parent, state: opts.state ?? EditorState.create({ doc: opts.doc, extensions: ext }) });
 

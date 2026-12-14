@@ -1,6 +1,7 @@
 // Not Al — arayüz. Framework yok, sadece düz JS.
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
+import { HIGHLIGHT, KIND, base, csvDoc, csvText, dirname, esc, ext, headingsOf, low, parseQuery, resolve, slug, wikiHref, wikify } from './lib.js';
 import { createEditor, calloutOf } from './vendor/editor.js';
 
 const T = window.__TAURI__;
@@ -28,17 +29,20 @@ const focusedView = () => focusedPane().viewEl;
 const paneNotes = () => panes.map(p => p.note).filter(Boolean);
 const paneOf = note => panes.find(p => p.note === note) || null;
 
-const KIND = {
-  md: 'md', markdown: 'md', txt: 'txt', pdf: 'pdf', docx: 'docx', csv: 'csv',
-  xlsx: 'sheet', xls: 'sheet', xlsm: 'sheet', ods: 'sheet', html: 'html', htm: 'html',
-  png: 'img', jpg: 'img', jpeg: 'img', gif: 'img', webp: 'img', svg: 'img', bmp: 'img',
-  mp4: 'video', m4v: 'video', webm: 'video', mkv: 'video', mov: 'video', avi: 'video',
-  ogv: 'video', wmv: 'video', flv: 'video', mpg: 'video', mpeg: 'video', '3gp': 'video',
+// dosya ikonları: köşesi kıvrık sayfa + içinde türü anlatan küçük bir çizim (24'lük kutu)
+const PAGE = '<path class="pg" d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>';
+const FILE_GLYPH = {
+  md: '<path d="M8 17.5v-5l2 2.5 2-2.5v5M15.5 12.5v5m-1.6-1.6 1.6 1.6 1.6-1.6"/>',
+  txt: '<path d="M8.5 12.5h7M8.5 15.5h7M8.5 18h4"/>',
+  pdf: '<path d="M8.5 12.5h7M8.5 15h7M8.5 17.5h7"/><path d="M8.5 10h2.5"/>',
+  docx: '<path d="M8 12l1.4 6 2.6-5 2.6 5 1.4-6"/>',
+  csv: '<path d="M8 11.5h8v7H8zM8 15h8M12 11.5v7"/>',
+  sheet: '<path d="M8 11.5h8v7H8zM8 15h8M12 11.5v7"/>',
+  html: '<path d="M10 12.5 8 15l2 2.5M14 12.5l2 2.5-2 2.5"/>',
+  img: '<circle cx="9.6" cy="12.4" r="1.2"/><path d="M19 17l-3.5-3.5L9 20"/>',
+  video: '<path class="fill" d="M10 11.8v6.4l5-3.2z"/>',
 };
-const FILE_ICONS = {
-  md: 'M', txt: 'T', pdf: 'P', docx: 'W',
-  csv: 'C', sheet: 'E', html: 'H', img: 'I', video: 'V',
-};
+const fileIcon = kind => `<svg viewBox="0 0 24 24">${PAGE}${FILE_GLYPH[kind]}</svg>`;
 const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 
 // ---------- yardımcılar ----------
@@ -46,19 +50,6 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
 };
-const ext = p => (p.match(/\.([^./]+)$/)?.[1] || '').toLowerCase();
-const base = p => p.slice(p.lastIndexOf('/') + 1);
-const dirname = p => p.slice(0, p.lastIndexOf('/')) || '/';
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function resolve(dir, rel) {
-  const parts = (rel.startsWith('/') ? rel : dir + '/' + rel).split('/');
-  const out = [];
-  for (const p of parts) {
-    if (p === '' || p === '.') continue;
-    if (p === '..') out.pop(); else out.push(p);
-  }
-  return '/' + out.join('/');
-}
 const stamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
 const say = (msg, ms = 2500) => {
   statusEl.textContent = msg;
@@ -203,7 +194,7 @@ function row(e, depth, isOpen) {
   if (!e.dir) {
     const kind = KIND[x] || 'txt';
     icon.dataset.kind = kind;
-    icon.textContent = FILE_ICONS[kind];
+    icon.innerHTML = fileIcon(kind);
   }
   icon.setAttribute('aria-hidden', 'true');
   const label = document.createElement('span');
@@ -842,7 +833,7 @@ for (const p of panes) {
   p.viewEl.addEventListener('contextmenu', ev => {
     if (ev.defaultPrevented) return;
     // okunur içerik (önizleme, docx, pdf, resim, video): tarayıcının kendi menüsü açılsın
-    if (ev.target.closest?.('.doc, .pdf, .img, iframe, video') || String(getSelection())) return;
+    if (ev.target.closest?.('.doc, .pdf, .img, iframe, .vp') || String(getSelection())) return;
     ev.preventDefault();
     showFmt(ev.clientX, ev.clientY, true);
   });
@@ -860,6 +851,7 @@ function snapshotPane(p) {
   const ta = p.note.ed;
   t.scroll = ta ? ta.scrollTop : p.viewEl.scrollTop;
   if (ta) t.editorState = ta.state;
+  if (p.note.video) t.time = p.note.video.currentTime;
   t.preview = p.note.kind === 'md' && !p.note.editing;
 }
 
@@ -869,6 +861,7 @@ function disposePane(p) {
   closeSheetMenu();
   flushNote(note);
   note.stopPdf?.();
+  note.stopVideo?.();
   note.pdf?.destroy();
   note.ed?.destroy();
   p.note = null;
@@ -1025,6 +1018,314 @@ async function syncFromDisk(note) {
   say('Dosya dışarıda değişmiş; yeniden yüklendi', 3000);
 }
 
+// ---------- video oynatıcı ----------
+// GStreamer "asset://" açamadığı için video, arka ucun 127.0.0.1'deki
+// anahtarlı akış sunucusundan gelir (media_base).
+let mediaBaseP = null;
+const mediaUrl = async path => {
+  mediaBaseP ||= invoke('media_base').catch(e => { mediaBaseP = null; throw e; });
+  return await mediaBaseP + path.split('/').map(encodeURIComponent).join('/');
+};
+const VP_ICON = {
+  play: '<path d="M8 5.5v13l11-6.5z"/>',
+  pause: '<path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/>',
+  back: '<path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z"/><text x="12" y="16.6" font-size="7.5" text-anchor="middle" font-family="sans-serif" font-weight="700">10</text>',
+  fwd: '<path d="M12 5V2l5 4-5 4V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z"/><text x="12" y="16.6" font-size="7.5" text-anchor="middle" font-family="sans-serif" font-weight="700">10</text>',
+  vol: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15 8.5a5 5 0 0 1 0 7M17.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  mute: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  loop: '<path d="M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2z"/>',
+  full: '<path d="M4 9V4h5v2H6v3zm11-5h5v5h-2V6h-3zM6 15v3h3v2H4v-5zm12 0h2v5h-5v-2h3z"/>',
+  unfull: '<path d="M7 4h2v5H4V7h3zm8 0h2v3h3v2h-5zM4 15h5v5H7v-3H4zm11 0h5v2h-3v3h-2z"/>',
+};
+const vpIcon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${VP_ICON[name]}</svg>`;
+const vpTime = t => {
+  if (!isFinite(t)) return '0:00';
+  t = Math.max(0, Math.floor(t));
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, sec = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+};
+const VP_SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+let vpFull = null;   // tam ekrandaki oynatıcının çıkış işlevi
+
+async function videoPlayer(path, note, surface, isStale) {
+  const url = await mediaUrl(path);
+  if (isStale()) return;
+  const el = document.createElement('div');
+  el.className = 'vp paused';
+  el.tabIndex = 0;
+  el.innerHTML = `
+    <video preload="metadata" playsinline></video>
+    <div class="vp-msg" hidden></div>
+    <button class="vp-big" title="Oynat (Boşluk)">${vpIcon('play')}</button>
+    <div class="vp-osd" hidden></div>
+    <div class="vp-bar">
+      <div class="vp-seek"><div class="vp-track"><div class="vp-buf"></div><div class="vp-done"></div></div><div class="vp-knob"></div><div class="vp-tip" hidden></div></div>
+      <div class="vp-row">
+        <button data-a="play" title="Oynat / duraklat (Boşluk, K)">${vpIcon('play')}</button>
+        <button data-a="back" class="vp-skip" title="10 sn geri (J)">${vpIcon('back')}</button>
+        <button data-a="fwd" class="vp-skip" title="10 sn ileri (L)">${vpIcon('fwd')}</button>
+        <span class="vp-vol"><button data-a="mute" title="Sessiz (M)">${vpIcon('vol')}</button><input type="range" min="0" max="1" step="0.01" title="Ses (↑ ↓)"></span>
+        <span class="vp-time"><span class="vp-cur">0:00</span><span class="vp-dur"> / 0:00</span></span>
+        <span class="vp-gap"></span>
+        <button data-a="speed" class="vp-speed" title="Hız (&lt; &gt;)">1×</button>
+        <button data-a="loop" class="vp-loop" title="Döngü">${vpIcon('loop')}</button>
+        <button data-a="full" title="Tam ekran (F)">${vpIcon('full')}</button>
+      </div>
+    </div>`;
+  const q = s => el.querySelector(s);
+  const v = q('video'), bar = q('.vp-bar'), seek = q('.vp-seek'), tip = q('.vp-tip');
+  const playBtn = q('[data-a=play]'), muteBtn = q('[data-a=mute]'), volIn = q('.vp-vol input');
+  const speedBtn = q('[data-a=speed]'), loopBtn = q('[data-a=loop]'), fullBtn = q('[data-a=full]');
+  const msg = q('.vp-msg'), osd = q('.vp-osd');
+
+  v.volume = Math.min(1, Math.max(0, +(store.get('videoVol') ?? 1)));
+  v.muted = store.get('videoMuted') === '1';
+  const resumeAt = note.tab.time || 0;
+
+  const togglePlay = () => {
+    if (v.paused || v.ended) v.play().catch(() => {});
+    else v.pause();
+  };
+  const seekTo = t => {
+    if (!isFinite(v.duration)) return;
+    v.currentTime = Math.min(Math.max(0, t), v.duration);
+    drawTime();
+  };
+  let osdTimer = 0;
+  const flash = text => {
+    osd.textContent = text;
+    osd.hidden = false;
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => { osd.hidden = true; }, 700);
+  };
+  const setVol = x => {
+    v.volume = Math.min(1, Math.max(0, Math.round(x * 100) / 100));
+    if (v.volume > 0) v.muted = false;
+    flash(`Ses %${Math.round(v.volume * 100)}`);
+  };
+  const setSpeed = x => {
+    v.playbackRate = x;
+    flash(`${x}×`);
+  };
+
+  let scrubbing = false;
+  const drawTime = () => {
+    const d = v.duration, t = scrubbing ? scrubT : v.currentTime;
+    const f = isFinite(d) && d > 0 ? t / d : 0;
+    el.style.setProperty('--vp-done', f);
+    q('.vp-cur').textContent = vpTime(t);
+    q('.vp-dur').textContent = ` / ${vpTime(d)}`;
+    let buf = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (v.buffered.start(i) <= v.currentTime + 0.5) buf = Math.max(buf, v.buffered.end(i));
+    }
+    el.style.setProperty('--vp-buf', isFinite(d) && d > 0 ? buf / d : 0);
+  };
+  const drawState = () => {
+    const paused = v.paused || v.ended;
+    el.classList.toggle('paused', paused);
+    playBtn.innerHTML = vpIcon(paused ? 'play' : 'pause');
+    playBtn.title = paused ? 'Oynat (Boşluk, K)' : 'Duraklat (Boşluk, K)';
+    if (paused) wake();
+  };
+  const drawVol = () => {
+    const silent = v.muted || v.volume === 0;
+    muteBtn.innerHTML = vpIcon(silent ? 'mute' : 'vol');
+    volIn.value = v.muted ? 0 : v.volume;
+    volIn.style.setProperty('--v', volIn.value);
+    store.set('videoVol', v.volume);
+    store.set('videoMuted', v.muted ? '1' : '0');
+  };
+
+  // fare durunca çubuk ve imleç gizlenir (oynarken)
+  let idleTimer = 0;
+  const wake = () => {
+    el.classList.remove('idle');
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (!v.paused && !scrubbing && !bar.matches(':hover') && !speedMenu) el.classList.add('idle');
+    }, 2200);
+  };
+
+  v.addEventListener('loadedmetadata', () => {
+    if (resumeAt > 0 && resumeAt < v.duration - 1) v.currentTime = resumeAt;
+    drawTime();
+  });
+  for (const ev of ['timeupdate', 'durationchange', 'progress', 'seeked']) v.addEventListener(ev, drawTime);
+  for (const ev of ['play', 'pause', 'ended']) v.addEventListener(ev, drawState);
+  v.addEventListener('volumechange', drawVol);
+  v.addEventListener('ratechange', () => { speedBtn.textContent = `${v.playbackRate}×`; });
+  v.addEventListener('waiting', () => el.classList.add('loading'));
+  for (const ev of ['playing', 'canplay', 'seeked']) v.addEventListener(ev, () => el.classList.remove('loading'));
+  v.addEventListener('error', () => {
+    const code = v.error?.code;
+    msg.textContent = code === 4
+      ? 'Bu video oynatılamıyor: biçim ya da kodek desteklenmiyor. (gstreamer1.0-libav ve gstreamer1.0-plugins-bad paketleri gerekebilir.)'
+      : 'Video okunamadı.';
+    msg.hidden = false;
+    el.classList.add('failed');
+  });
+
+  // ilerleme çubuğu: tıkla / sürükle, üstünde zaman ipucu
+  let scrubT = 0;
+  const posT = ev => {
+    const r = seek.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) * (v.duration || 0);
+  };
+  seek.addEventListener('pointermove', ev => {
+    if (!isFinite(v.duration)) return;
+    const r = seek.getBoundingClientRect();
+    tip.hidden = false;
+    tip.textContent = vpTime(posT(ev));
+    tip.style.left = `${Math.min(Math.max(ev.clientX - r.left, 22), r.width - 22)}px`;
+  });
+  seek.addEventListener('pointerleave', () => { if (!scrubbing) tip.hidden = true; });
+  let wasPlaying = false;
+  seek.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0 || !isFinite(v.duration)) return;
+    ev.preventDefault();
+    seek.setPointerCapture(ev.pointerId);
+    scrubbing = true;
+    wasPlaying = !v.paused;
+    v.pause();
+    el.classList.add('scrubbing');
+    scrubT = posT(ev);
+    drawTime();
+  });
+  seek.addEventListener('pointermove', ev => {
+    if (!scrubbing) return;
+    scrubT = posT(ev);
+    drawTime();
+    if (v.fastSeek) v.fastSeek(scrubT); else v.currentTime = scrubT;
+  });
+  const endScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    el.classList.remove('scrubbing');
+    tip.hidden = !seek.matches(':hover');
+    seekTo(scrubT);
+    if (wasPlaying) v.play().catch(() => {});
+  };
+  seek.addEventListener('pointerup', endScrub);
+  seek.addEventListener('pointercancel', endScrub);
+
+  volIn.addEventListener('input', () => { v.volume = +volIn.value; v.muted = +volIn.value === 0; });
+
+  // hız menüsü
+  let speedMenu = null;
+  const closeSpeed = () => { speedMenu?.remove(); speedMenu = null; };
+  const openSpeed = () => {
+    if (speedMenu) return closeSpeed();
+    speedMenu = document.createElement('div');
+    speedMenu.className = 'vp-menu';
+    for (const x of VP_SPEEDS) {
+      const b = document.createElement('button');
+      b.textContent = x === 1 ? 'Normal' : `${x}×`;
+      b.classList.toggle('on', x === v.playbackRate);
+      b.addEventListener('click', () => { setSpeed(x); closeSpeed(); });
+      speedMenu.append(b);
+    }
+    speedBtn.after(speedMenu);
+    speedMenu.style.left = `${speedBtn.offsetLeft + speedBtn.offsetWidth / 2}px`;
+  };
+
+  // tam ekran: oynatıcı pencereyi kaplar, pencere de tam ekrana geçer
+  const win = T.window.getCurrentWindow();
+  const exitFull = () => setFull(false);
+  const setFull = on => {
+    if (on === el.classList.contains('full')) return;
+    if (on) { if (vpFull && vpFull !== exitFull) vpFull(); vpFull = exitFull; }
+    else if (vpFull === exitFull) vpFull = null;
+    el.classList.toggle('full', on);
+    fullBtn.innerHTML = vpIcon(on ? 'unfull' : 'full');
+    fullBtn.title = on ? 'Tam ekrandan çık (F, Esc)' : 'Tam ekran (F)';
+    win.setFullscreen(on).catch(() => {});
+    el.focus({ preventScroll: true });
+  };
+
+  const act = {
+    play: togglePlay,
+    back: () => seekTo(v.currentTime - 10),
+    fwd: () => seekTo(v.currentTime + 10),
+    mute: () => { v.muted = !v.muted; },
+    speed: openSpeed,
+    loop: () => { v.loop = !v.loop; loopBtn.classList.toggle('on', v.loop); flash(v.loop ? 'Döngü açık' : 'Döngü kapalı'); },
+    full: () => setFull(!el.classList.contains('full')),
+  };
+  bar.addEventListener('mousedown', ev => { if (ev.target.closest('button')) ev.preventDefault(); });
+  bar.addEventListener('click', ev => {
+    const b = ev.target.closest('button[data-a]');
+    if (b) { ev.stopPropagation(); act[b.dataset.a](); }
+  });
+  q('.vp-big').addEventListener('click', togglePlay);
+  // videoya tek tık oynat/duraklat, çift tık tam ekran
+  let clickTimer = 0;
+  v.addEventListener('click', () => {
+    closeSpeed();
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(togglePlay, 220);
+  });
+  v.addEventListener('dblclick', () => { clearTimeout(clickTimer); act.full(); });
+  el.addEventListener('pointermove', wake);
+  el.addEventListener('pointerdown', ev => {
+    if (!ev.target.closest('.vp-menu, [data-a=speed]')) closeSpeed();
+    if (ev.target !== volIn) el.focus({ preventScroll: true });
+  });
+
+  el.addEventListener('keydown', ev => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.target === volIn && /^Arrow/.test(ev.key)) return;
+    const k = ev.key, d = v.duration;
+    if (k === ' ' || k === 'k' || k === 'K') togglePlay();
+    else if (k === 'ArrowLeft') seekTo(v.currentTime - (ev.shiftKey ? 1 : 5));
+    else if (k === 'ArrowRight') seekTo(v.currentTime + (ev.shiftKey ? 1 : 5));
+    else if (k === 'j' || k === 'J') act.back();
+    else if (k === 'l' || k === 'L') act.fwd();
+    else if (k === 'ArrowUp') setVol(v.volume + 0.05);
+    else if (k === 'ArrowDown') setVol(v.volume - 0.05);
+    else if (k === 'm' || k === 'M') act.mute();
+    else if (k === 'f' || k === 'F') act.full();
+    else if (k === 'Escape' && el.classList.contains('full')) setFull(false);
+    else if (k === 'Escape' && speedMenu) closeSpeed();
+    else if (k === 'Home') seekTo(0);
+    else if (k === 'End') seekTo(d);
+    else if (/^[0-9]$/.test(k) && isFinite(d)) seekTo(d * k / 10);
+    else if (k === '>' || k === '<') {
+      const i = VP_SPEEDS.indexOf(v.playbackRate);
+      const at = i < 0 ? 3 : i;
+      setSpeed(VP_SPEEDS[Math.min(VP_SPEEDS.length - 1, Math.max(0, at + (k === '>' ? 1 : -1)))]);
+    }
+    else if ((k === '.' || k === ',') && v.paused) seekTo(v.currentTime + (k === '.' ? 1 : -1) / 30);
+    else return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    wake();
+  });
+
+  // dar panelde daha az düğme
+  const ro = new ResizeObserver(([entry]) => {
+    const w = entry.contentRect.width;
+    el.classList.toggle('narrow', w < 520);
+    el.classList.toggle('tiny', w < 340);
+  });
+  ro.observe(el);
+
+  note.video = v;
+  note.stopVideo = () => {
+    ro.disconnect();
+    clearTimeout(idleTimer); clearTimeout(osdTimer); clearTimeout(clickTimer);
+    if (el.classList.contains('full')) setFull(false);
+    note.tab.time = v.currentTime || note.tab.time;
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  };
+
+  drawVol();
+  v.src = url;
+  surface.append(el);
+  if (note.pane?.i === focusIdx) el.focus({ preventScroll: true });
+}
+
 const RENDER = {
   async html(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
     const text = await invoke('read_text', { path });
@@ -1045,23 +1346,8 @@ const RENDER = {
     surface.append(i);
   },
 
-  async video(path, _token, _note = focusedNote(), surface = focusedView()) {
-    const v = document.createElement('video');
-    v.src = fileSrc(path);
-    v.controls = true;
-    v.preload = 'metadata';
-    v.playsInline = true;
-    v.title = base(path);
-    // Kodek yoksa (GStreamer eklentileri eksik) WebKit boş bir oynatıcı gösterir:
-    // sebebini yaz, dosya yine de listede ve oynatıcıda kalsın.
-    v.addEventListener('error', () => {
-      if (!v.isConnected || surface.querySelector('.video-error')) return;
-      const p = document.createElement('p');
-      p.className = 'empty video-error';
-      p.textContent = 'Bu video oynatılamadı; biçim ya da kodek (GStreamer) eksik olabilir.';
-      surface.append(p);
-    });
-    surface.append(v);
+  video(path, token, note = focusedNote(), surface = focusedView(), isStale = () => false) {
+    return videoPlayer(path, note, surface, isStale);
   },
 
   async docx(path, token, c = focusedNote(), surface = focusedView(), isStale = () => false) {
@@ -1158,7 +1444,8 @@ function layoutPdf(c = focusedNote(), surface = focusedView()) {
     pagesInRange.delete(wrap);
     job.task?.cancel();
     job.text?.cancel();
-    job.canvas?.remove();
+    // tuvalin piksel belleği GC'yi beklemeden hemen bırakılsın
+    if (job.canvas) { job.canvas.width = job.canvas.height = 0; job.canvas.remove(); }
     job.textDiv?.remove();
     job.page?.cleanup();
   };
@@ -1344,18 +1631,7 @@ function openHref(dir, href, page = null) {
   followLink(dir, p);
 }
 
-// [[Not#Başlık|etiket]] hedefi → "Not.md#Başlık". Uzantı yalnız bilinen bir türse sayılır
-// ("Toplantı 05.12" bir not adıdır, .12 uzantısı değil).
-function wikiHref(target) {
-  const i = target.indexOf('#');
-  const name = (i < 0 ? target : target.slice(0, i)).trim();
-  const anchor = i < 0 ? '' : target.slice(i);
-  if (!name) return anchor;
-  return (KIND[ext(name)] ? name : name + '.md') + anchor;
-}
 
-// Başlık → kimlik: küçük harf, boşluk → "-", noktalama atılır.
-const slug = t => low(t).trim().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s+/g, '-');
 
 function scrollToAnchor(page, anchor) {
   let a;
@@ -1450,27 +1726,6 @@ async function toggleMode(note = focusedNote(), surface = focusedView()) {
   refreshOutline();
 }
 
-// [[Not]] → [Not](<Not.md>),  ![[resim.png]] → ![](<resim.png>)
-// Kod blokları ve satır içi kod (`...`) olduğu gibi kalır.
-const CODE_SPANS = /^[ \t]*(?:(?:[-*+]|\d+[.)]|>)[ \t]+)*(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?(?:\n[ \t>]*\1[`~]*[ \t]*(?=\n|$)|$(?![\s\S]))|$)|(`+)[^`\n](?:[^\n]*?[^`\n])??\2(?!`)/gm;
-// ==vurgu== → <mark>vurgu</mark>: açılış ve kapanış işaretinin yanı boşluk olamaz.
-// Renk isteğe bağlı: =={g}vurgu== yeşil, =={r}vurgu== kırmızı, renksiz sarı.
-const HIGHLIGHT = /==(?:\{([gyr])\}\s*)?(?=\S)([^\n]*?\S)==/g;
-function wikify(text) {
-  const conv = part => part
-    .replace(/(!?)\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (m, bang, target, label) => {
-      target = target.trim();
-      if (bang) return `![](<${target}>)`;
-      return `[${label || target}](<${wikiHref(target)}>)`;
-    })
-    .replace(HIGHLIGHT, (m, color, body) => color ? `<mark class="hl-${color}">${body}</mark>` : `<mark>${body}</mark>`);
-  let out = '', last = 0;
-  for (const m of text.matchAll(CODE_SPANS)) {
-    out += conv(text.slice(last, m.index)) + m[0];
-    last = m.index + m[0].length;
-  }
-  return out + conv(text.slice(last));
-}
 
 // Önizleme HTML'i: notun içindeki ham HTML'den yalnız zararsız etiket ve
 // öznitelikler kalır. Betik, olay öznitelikleri (onerror=…), stil, form, iframe
@@ -2554,78 +2809,6 @@ function enableColumnResize(table, key = '') {
   });
 }
 
-// Ayraç: ilk satırlarda tırnak dışında her satırda aynı sayıda geçen aday.
-// Eşitlikte ; > sekme > , (Türkçe Excel ";" kullanır, ondalıkta "," vardır).
-function csvSep(text) {
-  const sample = text.slice(0, 65536);
-  let best = ',', bestScore = -1;
-  for (const sep of [';', '\t', ',']) {
-    const counts = [];
-    let n = 0, q = false;
-    for (let i = 0; i < sample.length && counts.length < 20; i++) {
-      const c = sample[i];
-      if (c === '"') q = !q;
-      else if (!q && c === sep) n++;
-      else if (!q && (c === '\n' || c === '\r')) {
-        if (c === '\r' && sample[i + 1] === '\n') i++;
-        counts.push(n); n = 0;
-      }
-    }
-    if (n || !counts.length) counts.push(n);
-    const first = counts[0];
-    if (!first) continue;
-    const same = counts.filter(x => x === first).length / counts.length;
-    const score = same * 1000 + Math.min(first, 999);
-    if (score > bestScore) { best = sep; bestScore = score; }
-  }
-  return best;
-}
-const csvCell = (v, sep) => (v.includes(sep) || /["\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
-
-// RFC 4180'e yakın: tırnak yalnız alanın başında açılır (12" boru gibi değerler bozulmaz),
-// CRLF / LF / yalnız CR satır sonları. raws: her kaydın dosyadaki özgün metni.
-function parseCsv(text, sep = csvSep(text)) {
-  const rows = [], raws = [];
-  let row = [], cell = '', q = false, start = true, rec = 0;
-  const endRow = (i, skip) => {
-    row.push(cell); rows.push(row); raws.push(text.slice(rec, i));
-    row = []; cell = ''; start = true; rec = i + skip;
-  };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (q) {
-      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
-      else cell += c;
-    } else if (c === '"' && start) { q = true; start = false; }
-    else if (c === sep) { row.push(cell); cell = ''; start = true; }
-    else if (c === '\n') endRow(i, 1);
-    else if (c === '\r') { const crlf = text[i + 1] === '\n'; endRow(i, crlf ? 2 : 1); if (crlf) i++; }
-    else { cell += c; start = false; }
-  }
-  if (text.length) endRow(text.length, 0);   // son kayıt (boş satır da olabilir)
-  return { rows, raws };
-}
-
-// CSV belgesi: satırlar + dosyanın biçimi (ayraç, satır sonu, BOM, sondaki boş satır).
-const csvRaw = new WeakMap();      // satır dizisi → [özgün metin, özgün değerler]
-function csvDoc(text) {
-  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
-  const body = text.slice(bom.length);
-  const sep = csvSep(body);
-  const eol = body.includes('\r\n') ? '\r\n' : body.includes('\n') ? '\n' : body.includes('\r') ? '\r' : '\n';
-  const tail = /(\r\n|\n|\r)$/.test(body) ? eol : '';
-  const { rows, raws } = parseCsv(tail ? body.slice(0, -eol.length) : body, sep);
-  rows.forEach((r, i) => csvRaw.set(r, [raws[i], [...r]]));
-  if (!rows.length) rows.push(['']);
-  return { rows, sep, eol, tail, bom, text };
-}
-function csvText({ rows, sep, eol, tail, bom }) {
-  return bom + rows.map(r => {
-    const o = csvRaw.get(r);
-    if (o && o[1].length === r.length && o[1].every((v, i) => v === r[i])) return o[0];
-    return r.map(v => csvCell(v, sep)).join(sep);
-  }).join(eol) + tail;
-}
 
 // ---------- sürükle-bırak ----------
 T.webview.getCurrentWebview().onDragDropEvent(async ev => {
@@ -2663,11 +2846,6 @@ const findEl = $('#find'), qEl = $('#q'), qnEl = $('#qn');
 let hits = [];      // [{ el }] — el: işaretlenen <mark> ya da pdf kutusu
 let hitIdx = -1;
 let curEl = null;
-const low = s => {
-  let l = s.toLocaleLowerCase('tr');
-  if (l.length !== s.length) l = Array.from(s, ch => { const x = ch.toLocaleLowerCase('tr'); return x.length === ch.length ? x : ch; }).join('');
-  return l.replace(/ı/g, 'i');
-};
 
 function openFind() {
   if (!focusedNote()) return;
@@ -2724,6 +2902,7 @@ async function runFind(keep = false) {
   let found;
   if (ta) found = textFind(ta.value, q);
   else if (note.kind === 'pdf') { clearHits(); found = await pdfFind(q, seq, note, surface); }
+  else if (note.kind === 'video') { clearHits(); found = []; }
   else {
     clearHits();
     const f = surface.querySelector('iframe');
@@ -2943,7 +3122,7 @@ function zoomStyle(kind, surface = focusedView(), path) {
   // WebKit bulanık çiziyor. 17,6 → 18px.
   const textPx = Math.max(10, Math.round(16 * zoom));
   surface.style.setProperty('--z', textPx / 16);
-  surface.style.zoom = kind === 'pdf' || kind === 'md' || kind === 'txt' || zoom === 1 ? '' : zoom;
+  surface.style.zoom = kind === 'pdf' || kind === 'md' || kind === 'txt' || kind === 'video' || zoom === 1 ? '' : zoom;
 }
 
 function setZoom(z) {
@@ -2999,25 +3178,6 @@ function markSnippet(text, marks) {
   return out + esc(text.slice(i));
 }
 
-// Sözdizimi: kelime kelime (hepsi aynı dosyada), "tam ifade", -hariç, yol:klasör, -yol:klasör,
-// ya da tüm sorgu /düzenli ifade/.
-function parseQuery(raw) {
-  const q = { terms: [], not: [], paths: [], notPaths: [], regex: null };
-  // /düzenli ifade/ diğer süzgeçlerle birlikte kullanılabilir (içinde boşluk olabilir)
-  const re = /(^|\s)\/((?:[^/\\\n]|\\.)+)\/(?=\s|$)/.exec(raw);
-  if (re) { q.regex = re[2]; raw = raw.slice(0, re.index) + ' ' + raw.slice(re.index + re[0].length); }
-  for (const tok of raw.match(/-?(?:yol:)?"[^"]*"?|\S+/gi) || []) {
-    const neg = tok.length > 1 && tok[0] === '-';
-    let x = neg ? tok.slice(1) : tok;
-    const isPath = /^yol:/i.test(x);
-    if (isPath) x = x.slice(4);
-    x = x.replace(/^"/, '').replace(/"$/, '');
-    if (!x) continue;
-    if (isPath) (neg ? q.notPaths : q.paths).push(low(x));
-    else (neg ? q.not : q.terms).push(x);
-  }
-  return q;
-}
 
 const relPath = p => p.startsWith(root + '/') ? p.slice(root.length + 1) : p;
 const SEARCH_TIP = '<span class="tip"><code>"tam ifade"</code> <code>-hariç</code> <code>yol:klasör</code> <code>/düzenli ifade/</code><br>Birden çok kelime: hepsi aynı dosyada geçmeli.</span>';
@@ -3204,30 +3364,6 @@ const outlineEl = $('#outline'), olistEl = $('#olist'), olTitleEl = $('#ol-title
 let outlineHeads = [];      // [{ level, text, pos }]
 let outlineTimer = 0;
 
-// Markdown başlıkları (kod blokları atlanır). pos: satırın metindeki konumu.
-function headingsOf(text) {
-  const out = [];
-  let fence = null, pos = 0;
-  for (const line of text.split('\n')) {
-    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (f) {
-      if (!fence) fence = f[1];
-      else if (f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = null;
-    } else if (!fence) {
-      const h = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
-      if (h && h[2]) {
-        const label = h[2]
-          .replace(/!?\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (m, a, b) => b || a)
-          .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-          .replace(/==(?:\{[gyr]\})?|\*\*|__|~~|`/g, '')
-          .replace(/\*+/g, '');
-        out.push({ level: h[1].length, text: label.trim() || h[2], pos });
-      }
-    }
-    pos += line.length + 1;
-  }
-  return out;
-}
 
 function setOutlineShown(on) {
   outlineEl.hidden = !on;

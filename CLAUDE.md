@@ -11,14 +11,40 @@ Rust lives in `~/.cargo`, so run `source ~/.cargo/env` before cargo or tauri com
 - **Rebuild the CodeMirror bundle:** `npm run editor`
   - Do this after any change to `editor/main.js`.
   - It runs esbuild and writes `ui/vendor/editor.js`, which is committed and loaded directly; there is no frontend build step.
-- **Build the .deb:** `pkill -x not-al; npx tauri build --bundles deb`
+- **Build the .deb:** `npx tauri build --bundles deb`
+  - Do not `pkill -x not-al`: the user's installed `/usr/bin/not-al` has the same name and is usually open. Stop only processes you started, by PID.
   - Output goes to `src-tauri/target/release/bundle/deb/Not Al_<ver>_amd64.deb`.
   - The user installs it with `sudo apt install "./src-tauri/target/release/bundle/deb/Not Al_<ver>_amd64.deb"`.
 - **Development:** `npm run dev` runs `tauri dev`.
 - **Syntax checks:**
   - JS: `node --check ui/app.js`
   - Rust: `cd src-tauri && cargo check`
-- There are no tests and no linter.
+- **Tests:** `npm test` runs both suites below. There is no linter.
+  - `npm run test:js`: `node --test` over `tests/*.test.js`, which test the pure helpers in `ui/lib.js`.
+  - `npm run test:rust`: `cargo test` over `src-tauri/src/tests.rs`. Each test works in its own temp folder.
+  - `npm run test:ui`: smoke test of the real app on a hidden Xvfb display (see Testing).
+
+## Testing
+
+Test the cheapest way first; touch the GUI last.
+
+**After every change to the code, run `npm test` before you say the work is done, and report the result.** If a test fails, fix the code (or the test, if the behavior change was intended) and run it again. When the change is visible in the UI, also check it with `tests/ui/run.sh` and look at a screenshot.
+
+1. **Logic goes in testable places.**
+   - Pure JS (no DOM, no Tauri) belongs in `ui/lib.js`, with a test in `tests/lib.test.js`.
+   - Backend logic gets a `#[test]` in `src-tauri/src/tests.rs`. Async commands are called with `tauri::async_runtime::block_on`.
+   - Add a test for every bug you fix there.
+2. **The GUI is tested only on a hidden Xvfb display, never on the user's screen.**
+   - The user works on their real desktop (`DISPLAY=:0`/`:1`). Never launch the app there, never send `xdotool` input to it, and never screenshot it.
+   - Never test in Chrome or a headless browser. There is no `window.__TAURI__` there, and WebKitGTK renders differently.
+   - Use `tests/ui/run.sh`:
+     - `start` builds the debug binary and starts Xvfb on a free display (`:99` and up). It launches the app with an isolated profile (fresh localStorage) and a throwaway vault (`NOT_AL_VAULT`, seeded with sample md/txt/csv), so it never touches `~/Notlar`.
+     - `x <xdotool args>` sends input to that display, e.g. `x key ctrl+e` or `x mousemove 100 170 click 1`. There is no window manager: the window is at 0,0 and 1100×720.
+     - `shot [file]` takes a screenshot. Open the PNG with the Read tool to see it. This is how to check visual work: rendering, layout, zoom, PDF, video.
+     - `stop` kills only the processes the script started.
+     - `smoke` runs start, checks that something was drawn, then stops.
+   - To test a release build, set `NOT_AL_BIN=src-tauri/target/release/not-al`.
+   - Put extra test files in the throwaway vault (`$NOT_AL_UI_DIR/kasa`, printed by `start`), not in `~/Notlar`.
 
 **Bump the version on every build the user receives.** Change it in both `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
 
@@ -35,8 +61,8 @@ All backend code is in this single file, and every command is async. File-system
   - `read_sheet` uses calamine and is capped at 5000 rows.
   - `render_md` uses pulldown-cmark and is used only for preview mode.
 - **`read_bytes`** returns a raw `ipc::Response`; it is used for PDFs.
-- **Videos** (MP4, WebM, MKV, MOV…) are listed in the tree and played with a native `<video controls>` element; the file itself is streamed through the asset protocol, not read into the frontend.
-- **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles, errors if the root is missing, and follows symlinked folders (the user's vault has some) but enters each real folder only once.
+- **Videos** (MP4, WebM, MKV, MOV…) play in a custom player (`videoPlayer` in `app.js`: seek bar, volume, speed, loop, fullscreen, keyboard shortcuts). GStreamer cannot open `asset://` URLs, so `media_base` returns the address of a small HTTP server on 127.0.0.1 (random port + token, Range support, video extensions only) that streams the file.
+- **`trash`** moves items into `<vault>/.cop`. `list_tree` skips dotfiles, errors if the root is missing, and follows symlinked folders (the user's vault has some) but enters each real folder only once; a link to a folder that is itself in the vault is shown empty. `NOT_AL_VAULT` overrides the default vault (used by tests).
 - **`read_text` / `write_text`** keep a path → format registry: non-UTF-8 files are read as Windows-1254 and written back in it, CRLF files get CRLF back. Writes are atomic (temp file + rename). rename/move/trash/restore move registry entries.
 - **`save_attachment` / `import_file`** write into an `ekler/` folder next to the note.
 - **New commands** must be added to the `invoke_handler` list.
@@ -45,6 +71,7 @@ All backend code is in this single file, and every command is async. File-system
 
 ### Frontend: `ui/`
 
+- **`ui/lib.js`** holds the pure helpers (`KIND`, path helpers, `low`/`slug`, `wikify`, CSV `csvDoc`/`csvText`, `parseQuery`, `headingsOf`). It has no DOM or Tauri access, so node can test it.
 - **`ui/app.js`** is one ES module.
   - It uses `window.__TAURI__` (`withGlobalTauri`) and has no framework.
   - It imports the vendored pdf.js and `ui/vendor/editor.js`.

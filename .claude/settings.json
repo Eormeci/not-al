@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm test)",
+      "Bash(npm run test:js)",
+      "Bash(npm run test:rust)",
+      "Bash(npm run test:ui)",
+      "Bash(tests/ui/run.sh *)",
+      "Bash(bash tests/ui/run.sh *)"
+    ]
+  }
+}

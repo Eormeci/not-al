@@ -36,7 +36,7 @@ const WELCOME: &str = "# Hoş geldin\n\nYeni notlar varsayılan olarak `.txt` do
 - `[[Başka not]]` yazarak notlar arası bağlantı kur\n\
 - Seçili dosyada **F2** yeniden adlandır, **Delete** sil (`.cop` klasörüne taşınır, **Ctrl+Z** geri alır)\n";
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 struct Entry {
     name: String,
     path: String,
@@ -49,14 +49,44 @@ fn walk(dir: &Path) -> Vec<Entry> {
     if let Ok(c) = fs::canonicalize(dir) {
         seen.insert(c);
     }
+    // Kasanın kendi (bağ olmayan) klasörleri: bunlara giden bağlar boş gösterilir,
+    // içerik gerçek yerinde görünür (dizin okuma sırası ne olursa olsun).
+    let mut real = std::collections::HashSet::new();
+    real_dirs(dir, 0, &mut real, &mut 50_000usize);
     let mut budget = 50_000usize;
-    walk_n(dir, 0, &mut seen, &mut budget)
+    walk_n(dir, 0, &mut seen, &real, &mut budget)
+}
+
+fn real_dirs(dir: &Path, depth: u8, out: &mut std::collections::HashSet<PathBuf>, budget: &mut usize) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        if *budget == 0 {
+            return;
+        }
+        if ent.file_name().to_string_lossy().starts_with('.') || !ent.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        *budget -= 1;
+        if let Ok(c) = fs::canonicalize(ent.path()) {
+            out.insert(c);
+        }
+        real_dirs(&ent.path(), depth + 1, out, budget);
+    }
 }
 
 // Sembolik bağlı klasörler de izlenir (kasaya bağlanmış klasörler), ama her gerçek
 // klasöre bir kez girilir: üst klasöre bağ döngü yapmaz, aynı klasör iki kez dökülmez.
 // `budget` toplam öğe sınırı: `/`'a bağ gibi durumlarda tüm diski taramaz.
-fn walk_n(dir: &Path, depth: u8, seen: &mut std::collections::HashSet<PathBuf>, budget: &mut usize) -> Vec<Entry> {
+fn walk_n(
+    dir: &Path,
+    depth: u8,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    real: &std::collections::HashSet<PathBuf>,
+    budget: &mut usize,
+) -> Vec<Entry> {
     let mut v = Vec::new();
     if depth > 32 {
         return v; // aşırı derin ağaçlara karşı
@@ -82,8 +112,10 @@ fn walk_n(dir: &Path, depth: u8, seen: &mut std::collections::HashSet<PathBuf>, 
         };
         if is_dir {
             *budget -= 1;
-            let fresh = fs::canonicalize(&path).map(|c| seen.insert(c)).unwrap_or(false);
-            let children = if fresh { walk_n(&path, depth + 1, seen, budget) } else { vec![] };
+            let fresh = fs::canonicalize(&path)
+                .map(|c| !(ft.is_symlink() && real.contains(&c)) && seen.insert(c))
+                .unwrap_or(false);
+            let children = if fresh { walk_n(&path, depth + 1, seen, real, budget) } else { vec![] };
             v.push(Entry { children, name, path: s(&path), dir: true });
         } else if is_file {
             let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -226,7 +258,11 @@ fn unique(dir: &Path, name: &str) -> PathBuf {
 
 #[tauri::command]
 async fn default_vault(app: tauri::AppHandle) -> R<String> {
-    let p = app.path().home_dir().map_err(e)?.join("Notlar");
+    // NOT_AL_VAULT: testler kullanıcının ~/Notlar'ı yerine geçici bir kasayla çalışır.
+    let p = match std::env::var_os("NOT_AL_VAULT") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => app.path().home_dir().map_err(e)?.join("Notlar"),
+    };
     fs::create_dir_all(&p).map_err(e)?;
     if fs::read_dir(&p).map(|mut d| d.next().is_none()).unwrap_or(false) {
         fs::write(p.join("Hoş geldin.md"), WELCOME).ok();
@@ -1095,7 +1131,7 @@ async fn read_docx(path: String) -> R<String> {
 
 // ---------- tüm dosyalarda arama (Ctrl+Shift+F) ----------
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 struct Hit {
     path: String,
     line: usize,
@@ -1119,31 +1155,81 @@ fn fold_str(x: &str) -> String {
 }
 
 // Okunan metin ve katlanmış hali, dosya değişene kadar (boyut + mtime) bellekte.
-// Her tuş vuruşunda bütün kasa diskten yeniden okunmaz.
+// Her tuş vuruşunda bütün kasa diskten yeniden okunmaz. Önbelleğin toplam
+// boyutu sınırlı: dolunca en uzun süredir kullanılmayan dosyalar atılır.
+// Büyük dosyalar hiç önbelleğe girmez, her aramada diskten okunur.
+const CACHE_BUDGET: usize = 48 << 20; // metin + katlanmış hali, toplam
+const CACHE_MAX_FILE: u64 = 4 << 20;
+const SEARCH_MAX_FILE: u64 = 20_000_000;
+
 struct Cached {
     stamp: (std::time::SystemTime, u64),
     text: std::sync::Arc<str>,
     folded: std::sync::Arc<str>,
+    used: u64,
 }
-static TEXT_CACHE: LazyLock<Mutex<HashMap<String, Cached>>> = LazyLock::new(Default::default);
+impl Cached {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.folded.len()
+    }
+}
+#[derive(Default)]
+struct TextCache {
+    map: HashMap<String, Cached>,
+    bytes: usize,
+    tick: u64,
+}
+impl TextCache {
+    fn remove(&mut self, path: &str) {
+        if let Some(c) = self.map.remove(path) {
+            self.bytes -= c.bytes();
+        }
+    }
+    /// Diskte artık olmayan (silinmiş, taşınmış) dosyaların kayıtlarını atar.
+    fn drop_missing(&mut self) {
+        let gone: Vec<String> = self.map.keys().filter(|p| !Path::new(p).exists()).cloned().collect();
+        for p in gone {
+            self.remove(&p);
+        }
+    }
+    fn insert(&mut self, path: &str, c: Cached) {
+        self.remove(path);
+        let need = c.bytes();
+        while self.bytes + need > CACHE_BUDGET {
+            let Some(old) = self.map.iter().min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) else { break };
+            self.remove(&old);
+        }
+        self.bytes += need;
+        self.map.insert(path.to_string(), c);
+    }
+}
+static TEXT_CACHE: LazyLock<Mutex<TextCache>> = LazyLock::new(Default::default);
 
 fn cached_text(path: &str) -> Option<(std::sync::Arc<str>, std::sync::Arc<str>)> {
     let meta = fs::metadata(path).ok()?;
-    if meta.len() > 20_000_000 {
+    if meta.len() > SEARCH_MAX_FILE {
         return None;
     }
     let stamp = (meta.modified().ok()?, meta.len());
-    if let Some(c) = TEXT_CACHE.lock().ok()?.get(path) {
-        if c.stamp == stamp {
-            return Some((c.text.clone(), c.folded.clone()));
+    {
+        let mut cache = TEXT_CACHE.lock().ok()?;
+        cache.tick += 1;
+        let tick = cache.tick;
+        if let Some(c) = cache.map.get_mut(path) {
+            if c.stamp == stamp {
+                c.used = tick;
+                return Some((c.text.clone(), c.folded.clone()));
+            }
         }
+        cache.remove(path); // eski sürüm ya da yok
     }
     let text: std::sync::Arc<str> = decode(fs::read(path).ok()?).0.into();
     let folded: std::sync::Arc<str> = fold_str(&text).into();
-    TEXT_CACHE
-        .lock()
-        .ok()?
-        .insert(path.to_string(), Cached { stamp, text: text.clone(), folded: folded.clone() });
+    if meta.len() <= CACHE_MAX_FILE {
+        let mut cache = TEXT_CACHE.lock().ok()?;
+        let used = cache.tick;
+        cache.insert(path, Cached { stamp, text: text.clone(), folded: folded.clone(), used });
+    }
     Some((text, folded))
 }
 
@@ -1169,6 +1255,9 @@ async fn search_all(paths: Vec<String>, terms: Vec<String>, not: Vec<String>, re
     let mut out = Vec::new();
     if re.is_none() && terms.is_empty() {
         return Ok(out);
+    }
+    if let Ok(mut cache) = TEXT_CACHE.lock() {
+        cache.drop_missing();
     }
     for path in paths {
         let ext = Path::new(&path).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -1253,6 +1342,155 @@ async fn search_all(paths: Vec<String>, terms: Vec<String>, not: Vec<String>, re
     Ok(out)
 }
 
+// ---------- video akışı ----------
+// WebKitGTK videoyu GStreamer'a verir; GStreamer "asset://" adresini açamaz.
+// Videolar bu yüzden yalnız 127.0.0.1'de dinleyen, rastgele anahtarlı küçük
+// bir HTTP sunucusundan (Range destekli, büyük dosyalar belleğe alınmaz) gelir.
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "mpg", "mpeg", "3gp",
+];
+static MEDIA: LazyLock<Option<String>> = LazyLock::new(start_media_server);
+
+fn start_media_server() -> Option<String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let mut key = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut key)).ok()?;
+    let token: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let prefix = format!("/{token}/");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let prefix = prefix.clone();
+            std::thread::spawn(move || {
+                let _ = serve_media(stream, &prefix);
+            });
+        }
+    });
+    Some(format!("http://127.0.0.1:{port}/{token}"))
+}
+
+fn pct_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn video_mime(ext: &str) -> &'static str {
+    match ext {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_media(mut stream: std::net::TcpStream, prefix: &str) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let mut parts = line.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let mut range: Option<String> = None;
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range = Some(v.trim().to_string());
+                }
+            }
+        }
+        let fail = |s: &mut std::net::TcpStream, code: &str| {
+            write!(s, "HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+        };
+        let path = target
+            .split('?')
+            .next()
+            .and_then(|t| t.strip_prefix(prefix))
+            .and_then(pct_decode)
+            .map(|p| PathBuf::from(format!("/{p}")));
+        let path = match path {
+            Some(p) if method == "GET" || method == "HEAD" => p,
+            _ => {
+                fail(&mut stream, "404 Not Found")?;
+                continue;
+            }
+        };
+        let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let file = if VIDEO_EXTS.contains(&ext.as_str()) { File::open(&path).ok() } else { None };
+        let Some(mut file) = file else {
+            fail(&mut stream, "404 Not Found")?;
+            continue;
+        };
+        let len = file.metadata()?.len();
+        // "bytes=a-b", "bytes=a-", "bytes=-n"
+        let span = range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| {
+            let (a, b) = r.split(',').next()?.split_once('-')?;
+            let (a, b) = (a.trim(), b.trim());
+            if a.is_empty() {
+                let n: u64 = b.parse().ok()?;
+                Some((len.saturating_sub(n), len.checked_sub(1)?))
+            } else {
+                let a: u64 = a.parse().ok()?;
+                let b = if b.is_empty() { len.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(len.checked_sub(1)?) };
+                (a <= b).then_some((a, b))
+            }
+        });
+        if range.is_some() && span.is_none() {
+            write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\n\r\n")?;
+            continue;
+        }
+        let (start, count) = match span {
+            Some((a, b)) => (a, b - a + 1),
+            None => (0, len),
+        };
+        let mut head = match span {
+            Some((a, b)) => format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{len}\r\n"),
+            None => "HTTP/1.1 200 OK\r\n".to_string(),
+        };
+        head += &format!(
+            "Content-Type: {}\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n",
+            video_mime(&ext)
+        );
+        stream.write_all(head.as_bytes())?;
+        if method == "GET" {
+            file.seek(SeekFrom::Start(start))?;
+            std::io::copy(&mut file.take(count), &mut stream)?;
+        }
+        stream.flush()?;
+    }
+}
+
+#[tauri::command]
+async fn media_base() -> R<String> {
+    MEDIA.clone().ok_or_else(|| "video sunucusu başlatılamadı".into())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1261,8 +1499,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_vault, list_tree, read_text, write_text, read_bytes, create_note, create_dir,
             rename, move_entry, copy_entry, trash, import_file, save_attachment, render_md, read_sheet,
-            read_docx, search_all, restore, watch_vault
+            read_docx, search_all, restore, watch_vault, media_base
         ])
         .run(tauri::generate_context!())
         .expect("uygulama başlatılamadı");
 }
+
+#[cfg(test)]
+mod tests;
