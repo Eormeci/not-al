@@ -54,7 +54,7 @@ Test the cheapest way first; touch the GUI last.
 
 ### Backend: `src-tauri/src/main.rs`
 
-All backend code is in this single file, and every command is async. File-system commands work on absolute paths inside a "vault" folder (default `~/Notlar`).
+All backend code is in this single file except the calendar reminders (`src-tauri/src/takvim.rs`), and every command is async. File-system commands work on absolute paths inside a "vault" folder (default `~/Notlar`).
 
 - **Format conversion** happens in Rust and is returned to the frontend:
   - `read_docx` is a hand-written zip + quick-xml state machine (`Dx`). It produces HTML and inlines images as data URIs.
@@ -90,7 +90,10 @@ All backend code is in this single file, and every command is async. File-system
   - The formatting actions in the `FMT` object open from the right-click `#fmt` popup, not a toolbar. They operate through a textarea-like adapter API.
 - **Ctrl+H replace** works only in the md/txt editor (md preview switches to the editor). Replace-all is one CodeMirror transaction, so a single Ctrl+Z undoes it. `Ctrl+Shift+B` is the heading shortcut (Ctrl+H used to be).
 - **Global search (Ctrl+Shift+F)**: `parseQuery` splits the query into terms (AND per file), `"phrases"`, `-exclude`, `yol:`/`-yol:` path filters (applied in JS) and one `/regex/`. `search_all` caches decoded + case-folded file text by mtime/size and returns snippet marks as UTF-16 offsets. Replace-in-files (⇄) needs one term or a regex, touches only md/txt, and edits notes that are open through their editor (undoable) and other files with `write_text`.
-- **Outline (Ctrl+Shift+O)** replaces the tree in the sidebar like global search does (`body.outline`); `headingsOf` skips fenced code. **Heading folding** uses lang-markdown's fold service with `codeFolding()` and a ▾/▸ widget (`headingFold` in `editor/main.js`); `setHits` unfolds a fold that hides the current hit.
+- **Outline (Ctrl+Shift+O)** replaces the tree in the sidebar like global search does (`body.outline`); `headingsOf` skips fenced code. Its button (`.ol-btn`) sits next to Önizle in each pane bar, only for md. **Heading folding** uses lang-markdown's fold service with `codeFolding()` and a ▾/▸ widget (`headingFold` in `editor/main.js`); `setHits` unfolds a fold that hides the current hit.
+- **Calendar (Ctrl+Shift+T)** replaces the tree in the sidebar (`body.calendar`). Plans are lines in `<vault>/Takvim.md` (`- 2026-12-17 14:30 Metin`, no time = all day); `parsePlans` in `ui/lib.js` and `parse_line` in `takvim.rs` must accept the same lines.
+  - Reminders: `calendar_setup` installs the `not-al-hatirlat` systemd user timer (every 5 min), which runs `not-al --hatirlat <data dir>`: one check, at most one `notify-send`, exit. No loops or retries in the process; sent alerts are saved to `takvim-durum.json` *before* notifying so they cannot repeat.
+  - Debug builds and runs with `NOT_AL_VAULT` never touch the user's systemd.
 - **Command palette (Ctrl+Shift+P)**: the `COMMANDS` table in `app.js`; recently used commands are kept in localStorage `recentCmds`.
 - **Ctrl+F search** works differently per view:
   - editor: `setHits` decorations

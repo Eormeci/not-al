@@ -22,6 +22,20 @@ export function resolve(dir, rel) {
   return '/' + out.join('/');
 }
 
+const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
+// Dosya adındaki # başlık ayracı olmasın. %23 içeren gerçek adları bir kez çöz.
+export function mdPath(path) {
+  try { return decodeURI(path.replace(/%23/g, '#')); } catch { return path; }
+}
+
+export function mdLink(abs, path) {
+  const dir = dirname(path);
+  const rel = abs.startsWith(dir + '/') ? abs.slice(dir.length + 1) : abs;
+  const target = rel.replace(/[%#<>\\|\r\n]/g, encodeURIComponent);
+  const label = base(abs).replace(/[\r\n]/g, ' ').replace(/[\\[\]]/g, '\\$&');
+  return IMG.test(abs) ? '![](<'+target+'>)' : '['+label+'](<'+target+'>)';
+}
+
 // [[Not#Başlık|etiket]] hedefi → "Not.md#Başlık". Uzantı yalnız bilinen bir türse sayılır
 // ("Toplantı 05.12" bir not adıdır, .12 uzantısı değil).
 export function wikiHref(target) {
@@ -179,4 +193,178 @@ export function headingsOf(text) {
     pos += line.length + 1;
   }
   return out;
+}
+
+// Markdown tabloları
+const mdEsc = s => s.replace(/[\\|]/g, '\\$&');
+export const mdRow = cells => '| ' + cells.map(mdEsc).join(' | ') + ' |';
+
+export function pipeParts(text) {
+  if (!text.includes('|')) return null;
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (text[i] === '\\' && (text[i + 1] === '|' || text[i + 1] === '\\')) {
+      i++;
+    } else if (i === text.length || text[i] === '|') {
+      const raw = text.slice(start, i);
+      // "|  |" içindeki iki boşluğun ortasına yaz, kaynakta "| değer |" kalsın.
+      const from = start + (raw.trim() ? raw.length - raw.trimStart().length : Math.ceil(raw.length / 2));
+      const to = Math.max(from, start + raw.trimEnd().length);
+      parts.push({ from, to, text: raw.trim().replace(/\\([\\|])/g, '$1') });
+      start = i + 1;
+    }
+  }
+  if (parts.length < 2) return null; // yalnız kaçışlı çizgiler
+  if (parts[0].text === '') parts.shift();
+  if (parts.at(-1)?.text === '') parts.pop();
+  return parts.length ? parts : null;
+}
+
+function pipeCells(text) {
+  return pipeParts(text)?.map(part => part.text) ?? null;
+}
+
+export function readTables(doc) {
+  const tables = [];
+  let fence;
+  for (let n = 1; n < doc.lines; n++) {
+    const line = doc.line(n);
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.text);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      continue;
+    }
+    if (fence || /^( {4}|\t)/.test(line.text)) continue;
+    const header = pipeCells(line.text);
+    if (!header) continue;
+    const separator = pipeCells(doc.line(n + 1).text);
+    if (separator?.length !== header.length || !separator.every(cell => /^:?-+:?$/.test(cell))) continue;
+    const rows = [header];
+    let end = doc.line(++n).to;
+    while (n < doc.lines) {
+      const next = doc.line(n + 1);
+      const cells = pipeCells(next.text);
+      if (cells?.length !== header.length) break;
+      rows.push(cells);
+      end = next.to;
+      n++;
+    }
+    tables.push({ from: line.from, to: end, rows });
+  }
+  return tables;
+}
+
+// Tablo nasıl çizilsin: imleç içindeyse 'source' (ham Markdown), bütünüyle seçiliyse 'selected', yoksa 'cells'.
+// Seçimin yalnız kenara değmesi tabloyu açmaz. Tabloyla başlayan not ilk açıldığında (imleç 0) hücreli kalır.
+export function tableMode(table, from, to) {
+  if (from === to) return from && from >= table.from && from <= table.to ? 'source' : 'cells';
+  if (from <= table.from && to >= table.to) return 'selected';
+  return from < table.to && to > table.from ? 'source' : 'cells';
+}
+
+// Fareyle sürüklenen seçimin ucu tablonun yakın kenarındaysa uzak kenarına taşı.
+export function wholeTableDrag(tables, anchor, head) {
+  for (const t of tables) {
+    if (anchor < t.from && head >= t.from && head < t.to) return t.to;
+    if (anchor > t.to && head <= t.to && head > t.from) return t.from;
+  }
+  return head;
+}
+
+// Hücreyi değiştirirken komşulara ve mevcut hizalama boşluklarına dokunma.
+export function tableCellChange(line, column, value) {
+  const part = pipeParts(line)?.[column];
+  const text = value.replace(/[\r\n]+/g, ' ').trim();
+  if (!part || part.text === text) return null;
+  let insert = mdEsc(text);
+  if (!insert) {
+    if (!line.slice(0, part.from).trim()) insert = '| ';
+    if (!line.slice(part.to).trim()) insert += ' |';
+  }
+  return { from: part.from, to: part.to, insert };
+}
+
+// ---------- takvim ----------
+// Planlar kasadaki Takvim.md'de: "- 2026-12-17 14:30 Toplantı" ya da saatsiz "- 2026-12-18 Fatura öde".
+// Kurallar src-tauri/src/takvim.rs `parse_line` ile aynı olmalı (uyarıları o verir).
+const two = n => String(n).padStart(2, '0');
+export const dayKey = d => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+export const keyDate = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+const validTime = t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+
+export function parsePlans(text) {
+  const out = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const m = /^\s*-\s+(\d{4}-\d\d-\d\d)\s+(\S.*?)\s*$/.exec(raw);
+    if (!m || dayKey(keyDate(m[1])) !== m[1]) continue;
+    const t = /^(\d\d:\d\d)\s+(\S.*)$/.exec(m[2]);
+    const timed = t && validTime(t[1]);
+    out.push({ day: m[1], time: timed ? t[1] : '', text: timed ? t[2] : m[2], raw });
+  }
+  // saatsiz planlar günün başında
+  return out.sort((a, b) => (a.day + a.time < b.day + b.time ? -1 : a.day + a.time > b.day + b.time ? 1 : 0));
+}
+
+// "14:30 Toplantı", "9:00 Spor", "14.30 Toplantı" ya da yalnız "Fatura öde". Boşsa null, saat geçersizse hata.
+export function parsePlanInput(s) {
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  const m = /^(\d{1,2}:\d\d|\d\d\.\d\d)(?: (.*))?$/.exec(s);
+  if (!m) return { time: '', text: s };
+  const time = m[1].replace('.', ':').padStart(5, '0');
+  if (!validTime(time)) throw new Error('Geçersiz saat: ' + m[1]);
+  if (!m[2]) throw new Error('Saatten sonra planı yaz: ' + time + ' Toplantı');
+  return { time, text: m[2] };
+}
+
+export const planLine = p => `- ${p.day} ${p.time ? p.time + ' ' : ''}${p.text}`;
+
+// Planı tarih sırasındaki yerine ekler; dosyadaki diğer satırlara dokunmaz.
+export function addPlan(text, plan) {
+  if (!text.trim()) text = '# Takvim\n\n';
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const key = plan.day + plan.time;
+  let at = -1, last = -1;
+  lines.forEach((l, i) => {
+    const [p] = parsePlans(l);
+    if (!p) return;
+    last = i;
+    if (at < 0 && p.day + p.time > key) at = i;
+  });
+  if (at < 0) at = last >= 0 ? last + 1 : lines.length - (lines.at(-1) === '' ? 1 : 0);
+  lines.splice(at, 0, planLine(plan));
+  const out = lines.join(eol);
+  return out.endsWith('\n') ? out : out + eol;
+}
+
+// Satırı siler; dosya bu arada değişip satır kaybolduysa null.
+export function removePlan(text, raw) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const i = lines.indexOf(raw);
+  if (i < 0) return null;
+  lines.splice(i, 1);
+  return lines.join(eol);
+}
+
+// Ayın günleri, pazartesiden başlayan 6 hafta (ay değişince altındaki liste kaymasın).
+export function monthDays(year, month) {
+  const lead = (new Date(year, month, 1).getDay() + 6) % 7;
+  return Array.from({ length: 42 }, (_, i) => dayKey(new Date(year, month, 1 - lead + i)));
+}
+
+// Plana kalan süre: "12 dk", "3 sa", "yarın", "5 gün". Geçtiyse ''.
+export function untilPlan(p, now) {
+  const days = Math.round((keyDate(p.day) - keyDate(dayKey(now))) / 864e5);
+  if (days < 0) return '';
+  if (days === 1) return 'yarın';
+  if (days > 1) return `${days} gün`;
+  if (!p.time) return 'bugün';
+  const [h, m] = p.time.split(':').map(Number);
+  const left = h * 60 + m - now.getHours() * 60 - now.getMinutes();
+  if (left < 0) return '';
+  return left === 0 ? 'şimdi' : left < 60 ? `${left} dk` : `${Math.floor(left / 60)} sa${left % 60 ? ` ${left % 60} dk` : ''}`;
 }

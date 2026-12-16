@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   KIND, ext, base, dirname, esc, resolve, low, slug, wikiHref, wikify,
+  mdLink, mdPath, mdRow, pipeParts, tableCellChange, tableMode, wholeTableDrag,
   csvSep, csvCell, parseCsv, csvDoc, csvText, parseQuery, headingsOf,
+  parsePlans, parsePlanInput, addPlan, removePlan, monthDays, untilPlan,
 } from '../ui/lib.js';
 
 test('yol yardımcıları', () => {
@@ -142,4 +144,89 @@ test('headingsOf: kod blokları atlanır, biçim işaretleri temizlenir', () => 
     [1, 'Bir'], [2, 'Kalın etiket'], [3, 'girintili kod bağ'],
   ]);
   assert.equal(text.slice(h[1].pos, h[1].pos + 2), '##');
+});
+
+test('Markdown tablosunda boş hücre doldurma, çok satırlı yapıştırma ve kaçışlar', () => {
+  const values = line => pipeParts(line).map(p => p.text);
+  const edit = (line, k, value) => {
+    const { from, to, insert } = tableCellChange(line, k, value);
+    return line.slice(0, from) + insert + line.slice(to);
+  };
+  const row = edit('|  |  |', 0, 'İş | sıra\\yol');
+  assert.deepEqual(values(row), ['İş | sıra\\yol', '']);
+  assert.deepEqual(values(edit(row, 1, 'ilk\r\nikinci')), ['İş | sıra\\yol', 'ilk ikinci']);
+  assert.equal(tableCellChange(row, 0, 'İş | sıra\\yol'), null);
+  assert.equal(edit('|  |  |', 0, 'Elma'), '| Elma |  |');
+  assert.equal(edit('| a  | b |', 1, 'c'), '| a  | c |');
+  assert.deepEqual(values(edit('A | B', 0, '')), ['', 'B']);
+  assert.deepEqual(values(edit('A | B', 1, '')), ['A', '']);
+  assert.deepEqual(values(mdRow(['x|y'])), ['x|y']);
+  assert.equal(pipeParts('a\\|b'), null);
+});
+
+test('sürüklenen eklerin adındaki #, yüzde ve köşeli ayraçlar bağlantıyı bozmaz', () => {
+  const note = '/kasa/not.md';
+  assert.equal(mdLink('/kasa/ekler/[A] #5.pdf', note), '[\\[A\\] #5.pdf](<ekler/[A] %235.pdf>)');
+  assert.equal(mdLink('/kasa/ekler/İş #1.png', note), '![](<ekler/İş %231.png>)');
+  assert.equal(mdPath('ekler/İş%20%231.png'), 'ekler/İş #1.png');
+  assert.equal(mdPath('ekler/%2523.txt'), 'ekler/%23.txt');
+});
+
+test('takvim: plan satırları okunur, diğer satırlar atlanır, sıralanır', () => {
+  const text = '# Takvim\n\n- 2026-12-18 Fatura öde\r\n- 2026-12-17 14:30 Toplantı\n- 2026-02-30 yok\n- 2026-12-17 25:00 x\n- 2026-12-17\n- 2026-12-17 14:30\nmetin\n';
+  assert.deepEqual(parsePlans(text).map(p => [p.day, p.time, p.text]), [
+    ['2026-12-17', '', '25:00 x'], ['2026-12-17', '', '14:30'], ['2026-12-17', '14:30', 'Toplantı'], ['2026-12-18', '', 'Fatura öde'],
+  ]);
+});
+
+test('takvim: girişten saat ve metin ayrılır', () => {
+  assert.deepEqual(parsePlanInput(' 9:05  Spor '), { time: '09:05', text: 'Spor' });
+  assert.deepEqual(parsePlanInput('14.30 Toplantı'), { time: '14:30', text: 'Toplantı' });
+  assert.deepEqual(parsePlanInput('3 elma al'), { time: '', text: '3 elma al' });
+  assert.equal(parsePlanInput('  '), null);
+  assert.throws(() => parsePlanInput('25:00 x'), /Geçersiz saat/);
+  assert.throws(() => parsePlanInput('14:30'), /planı yaz/);
+});
+
+test('takvim: ekleme sıraya koyar, silme yalnız o satırı alır, gerisi aynı kalır', () => {
+  const P = (day, time, text) => ({ day, time, text });
+  let t = addPlan('', P('2026-12-17', '14:30', 'B'));
+  assert.equal(t, '# Takvim\n\n- 2026-12-17 14:30 B\n');
+  t = addPlan(t, P('2026-12-17', '', 'A'));
+  t = addPlan(t + '\nserbest not', P('2026-12-20', '08:00', 'C'));
+  assert.equal(t, '# Takvim\n\n- 2026-12-17 A\n- 2026-12-17 14:30 B\n- 2026-12-20 08:00 C\n\nserbest not\n');
+  assert.equal(removePlan(t, '- 2026-12-17 14:30 B'), '# Takvim\n\n- 2026-12-17 A\n- 2026-12-20 08:00 C\n\nserbest not\n');
+  assert.equal(removePlan(t, '- yok'), null);
+  assert.equal(addPlan('- 2026-12-18 X\r\n', P('2026-12-17', '', 'Y')), '- 2026-12-17 Y\r\n- 2026-12-18 X\r\n');
+});
+
+test('takvim: ay tablosu pazartesi başlar; kalan süre', () => {
+  const d = monthDays(2026, 11);   // 1 Aralık 2026 salı
+  assert.deepEqual([d[0], d[1], d.at(-1), d.length], ['2026-11-30', '2026-12-01', '2027-01-10', 42]);
+  assert.equal(monthDays(2027, 1)[0], '2027-02-01');   // ay pazartesi başlıyor
+  const now = new Date(2026, 11, 17, 14, 18);
+  const u = (day, time) => untilPlan({ day, time }, now);
+  assert.deepEqual([u('2026-12-17', '14:30'), u('2026-12-17', '16:20'), u('2026-12-17', '14:18'), u('2026-12-17', '14:00'), u('2026-12-17', ''), u('2026-12-18', '08:00'), u('2026-12-22', ''), u('2026-12-16', '')],
+    ['12 dk', '2 sa 2 dk', 'şimdi', '', 'bugün', 'yarın', '5 gün', '']);
+});
+
+test('tablo: imleç kaynağı açar, bütün seçim tabloyu seçili gösterir', () => {
+  const t = { from: 10, to: 50 };
+  assert.equal(tableMode(t, 20, 20), 'source');
+  assert.equal(tableMode(t, 20, 30), 'source');
+  assert.equal(tableMode(t, 5, 5), 'cells');
+  assert.equal(tableMode(t, 2, 10), 'cells');
+  assert.equal(tableMode(t, 50, 60), 'cells');
+  assert.equal(tableMode(t, 10, 50), 'selected');
+  assert.equal(tableMode(t, 0, 99), 'selected');
+  assert.equal(tableMode({ from: 0, to: 50 }, 0, 0), 'cells');
+});
+
+test('tablo: fareyle seçim tabloyu yarım bırakmaz', () => {
+  const t = [{ from: 10, to: 50 }];
+  assert.equal(wholeTableDrag(t, 2, 10), 50);
+  assert.equal(wholeTableDrag(t, 60, 50), 10);
+  assert.equal(wholeTableDrag(t, 2, 9), 9);
+  assert.equal(wholeTableDrag(t, 60, 51), 51);
+  assert.equal(wholeTableDrag(t, 2, 70), 70);
 });

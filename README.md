@@ -21,12 +21,14 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 - **Otomatik kayıt:** `.md` ve `.txt` dosyaları doğrudan düzenleyicide açılır, kaydetmeye gerek yok.
 - **Okuma görünümü:** `Ctrl+E` ile salt okunur önizleme.
 - **Birçok biçimi açar:** PDF, DOCX, XLSX / XLS / ODS, CSV, HTML, resimler ve videolar (MP4, WebM, MKV, MOV…). CSV ve tablolarda sütun genişliği başlık kenarından sürüklenerek ayarlanır.
-- **Sekmeler**, dosya ağacı, sürükle-bırak ile ekler (`ekler/` klasörüne kaydedilir).
+- **Markdown tabloları** doğrudan hücreye tıklayarak düzenlenir. `Tab` yan hücreye, `Enter` alt satıra geçer. `Shift` ile ters yönde ilerle. Satır ve sütun eklemek veya silmek için sağ tıkla. Tabloyu silmek için fareyle üzerinden sürükleyip seç, `Delete`'e bas.
+- **Sürükle bırak** ile dosya veya klasörleri sol taraftaki hedef klasöre kopyala. Aynı ad varsa kopyaya numara eklenir. Klasörlerin içindeki gizli öğeler ve sembolik bağlar atlanır. Markdown düzenleyicisine bıraktığın dosyalar `ekler/` içine kaydedilir ve imlecin olduğu yere bağlantıları eklenir.
 - **Bölünmüş görünüm:** paneli yan yana, alt alta ya da 2×2 (dört panel) olarak aç; her panelin kendi sekmeleri vardır. Aradaki çizgiyi sürükleyerek boyutları ayarla, çift tıklayarak eşitle. Sekme çubuğuna sağ tık → **Düzen**.
 - **Arama:** `Ctrl+P` ile dosya, `Ctrl+F` ile not içinde arama (PDF dahil).
 - **Bul ve değiştir:** `Ctrl+H` ile notta tek tek ya da hepsini değiştir (tek `Ctrl+Z` ile geri alınır).
 - **Tüm dosyalarda arama:** `Ctrl+Shift+F`. Birden çok kelime (hepsi aynı dosyada), `"tam ifade"`, `-hariç`, `yol:klasör` ve `/düzenli ifade/` desteklenir; ⇄ ile bulunan her yerde değiştirilebilir.
 - **Ana hat:** `Ctrl+Shift+O` ile notun başlıkları kenar çubuğunda; tıklayınca başlığa gider.
+- **Takvim:** `Ctrl+Shift+T` ile kenar çubuğunda. Günü seç, `14:30 Toplantı` yaz, `Enter`. Plandan 10 dakika önce ve vaktinde masaüstü bildirimi gelir; uygulama kapalıyken de çalışır (5 dakikada bir bakan bir systemd kullanıcı zamanlayıcısı). Planlar kasadaki `Takvim.md` dosyasında düz metin olarak durur. Uyarıları kapatmak için: `systemctl --user disable --now not-al-hatirlat.timer`.
 - **Başlık katlama:** başlığın solundaki ▾ ile bölümü katla; sağ tık → *Başlıkları katla / aç*.
 - **Komut paleti:** `Ctrl+Shift+P` ile tüm komutlar ve kısayolları.
 - **Yakınlaştırma:** `Ctrl+tekerlek`.

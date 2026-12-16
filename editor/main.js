@@ -2,8 +2,9 @@
 // `npm run editor` ile ui/vendor/editor.js olarak paketlenir.
 import { EditorState, StateField, StateEffect, Prec, Transaction, Facet } from '@codemirror/state';
 import { EditorView, ViewPlugin, Decoration, WidgetType, keymap } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo } from '@codemirror/commands';
 import { markdownKeymap } from '@codemirror/lang-markdown';
+import { mdRow, pipeParts, readTables, tableCellChange, tableMode, wholeTableDrag } from '../ui/lib.js';
 import { noteMarkdown } from './markdown.js';
 import { syntaxTree, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage,
   codeFolding, foldable, foldEffect, unfoldEffect, foldedRanges, foldAll, unfoldAll } from '@codemirror/language';
@@ -439,19 +440,12 @@ const tableColWidths = new Map();
 const docKeyFacet = Facet.define();
 
 class TableWidget extends WidgetType {
-  constructor(rows, key) { super(); this.rows = rows; this.key = key; }
-  eq(other) { return this.rows === other.rows; }
+  constructor(rows, key, selected) { super(); this.rows = rows; this.key = key; this.selected = selected; }
+  eq(other) { return this.rows === other.rows && this.selected === other.selected; }
   toDOM(view) {
     const wrapper = document.createElement('div');
     wrapper.className = 'cm-table-block';
-    const edit = document.createElement('button');
-    edit.type = 'button';
-    edit.textContent = 'Düzenle';
-    edit.addEventListener('click', () => {
-      const pos = view.posAtDOM(wrapper) + 1;
-      view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
-      view.focus();
-    });
+    wrapper.classList.toggle('selected', this.selected);
     const table = document.createElement('table');
     const heading = table.createTHead().insertRow();
     const body = table.createTBody();
@@ -532,27 +526,42 @@ class TableWidget extends WidgetType {
         input.setAttribute('aria-label', `Satır ${r + 1}, sütun ${k + 1}`);
         input.value = mirror.textContent = text;
         input.addEventListener('input', () => {
+          // Yapıştırılan satır sonları Markdown tablosunu bölmesin.
+          if (input.value.includes('\n')) {
+            const caret = input.selectionStart;
+            input.value = input.value.replace(/\n/g, ' ');
+            input.setSelectionRange(caret, caret);
+          }
           mirror.textContent = input.value;
           const doc = view.state.doc;
           const first = doc.lineAt(view.posAtDOM(wrapper)).number;
           const line = doc.line(first + (r === 0 ? 0 : r + 1));
-          const part = pipeParts(line.text)?.[k];
-          if (!part || part.text === input.value.trim()) return;
-          let insert = input.value.trim().replace(/[\\|]/g, '\\$&');
-          // Boş kenar hücresi, dış ayraç olmadan tablonun sütun sayısını değiştirir.
-          if (!insert) {
-            if (!line.text.slice(0, part.from).trim()) insert = '| ' + insert;
-            if (!line.text.slice(part.to).trim()) insert += ' |';
-          }
+          const change = tableCellChange(line.text, k, input.value);
+          if (!change) return;
           view.dispatch({
-            changes: { from: line.from + part.from, to: line.from + part.to, insert },
+            changes: { from: line.from + change.from, to: line.from + change.to, insert: change.insert },
             userEvent: 'input.type',
           });
         });
         input.addEventListener('keydown', event => {
-          if (event.key !== 'Enter' || event.isComposing) return;
+          if (event.isComposing || event.altKey) return;
+          if (event.ctrlKey || event.metaKey) {
+            const key = event.key.toLowerCase();
+            if (key !== 'z' && key !== 'y') return;
+            event.preventDefault();
+            if (key === 'y' || event.shiftKey) redo(view);
+            else undo(view);
+            return;
+          }
+          const step = event.shiftKey ? -1 : 1;
+          const index = r * cols + k + step;
+          let next;
+          if (event.key === 'Enter') next = table.rows[r + step]?.cells[k];
+          else if (event.key === 'Tab') next = table.rows[Math.floor(index / cols)]?.cells[index % cols];
+          else if (event.key !== 'Escape') return;
           event.preventDefault();
-          view.focus();
+          if (next) next.querySelector('textarea').focus();
+          else view.focus();
         });
         field.append(mirror, input);
         cell.append(field);
@@ -560,7 +569,13 @@ class TableWidget extends WidgetType {
         row.append(cell);
       });
     });
-    wrapper.append(edit, table);
+    wrapper.append(table);
+    wrapper.addEventListener('mousedown', ev => {
+      if (ev.button === 0 && ev.target.closest('td, th')) leaveTableSelection(view, wrapper);
+      dragSelectTable(view, wrapper, ev);
+    });
+    wrapper.addEventListener('focusin', () => leaveTableSelection(view, wrapper));
+    wrapper.addEventListener('dragstart', ev => ev.preventDefault());
     // Sağ tık: satır/sütun ekle-sil menüsü (format çubuğu yerine).
     // Tablo konumu menü açılışında çözülür; belge değişince menü kapanır (aşağıda).
     table.addEventListener('contextmenu', ev => {
@@ -579,6 +594,7 @@ class TableWidget extends WidgetType {
   updateDOM(wrapper) {
     const table = wrapper.querySelector('table');
     if (table.rows.length !== this.rows.length || table.rows[0].cells.length !== this.rows[0].length) return false;
+    wrapper.classList.toggle('selected', this.selected);
     this.rows.forEach((cells, r) => cells.forEach((text, k) => {
       const field = table.rows[r].cells[k].firstElementChild;
       const [mirror, input] = field.children;
@@ -590,15 +606,93 @@ class TableWidget extends WidgetType {
   }
 }
 
+// ---------- tabloyu bütün olarak seçme ----------
+function tableAt(view, wrapper) {
+  const pos = view.posAtDOM(wrapper);
+  return view.state.field(tableField).tables.find(t => pos >= t.from && pos <= t.to);
+}
+
+// Hücreye girilince tablo seçimi kalkar: yoksa sonra yazılan harf bütün tablonun yerine geçerdi.
+function leaveTableSelection(view, wrapper) {
+  const t = tableAt(view, wrapper);
+  const { from, to } = view.state.selection.main;
+  if (!t || from === to || from > t.from || to < t.to) return;
+  view.dispatch({ selection: { anchor: t.to < view.state.doc.length ? t.to + 1 : Math.max(0, t.from - 1) } });
+}
+
+// Hücreden başlayıp dışına taşan (ya da tablonun yanındaki boşluktan başlayan) sürükleme tabloyu seçer.
+// Bu sırada WebKit kendi metin seçimini de sürükler ve ucunu alt satıra kaydırır; tableDrag onu yok saydırır.
+let tableDrag = null;
+
+function dragSelectTable(view, wrapper, down) {
+  if (down.button !== 0 || down.target.closest('.col-grip')) return;
+  const cell = down.target.closest('td, th');
+  const table = tableAt(view, wrapper);
+  if (!table) return;
+  const select = ev => {
+    const pos = ev && !wrapper.contains(ev.target) ? view.posAtCoords({ x: ev.clientX, y: ev.clientY }, false) : table.from;
+    const up = pos < table.from;
+    const range = up ? { anchor: table.to, head: pos } : { anchor: table.from, head: Math.max(table.to, pos) };
+    const { anchor, head } = view.state.selection.main;
+    tableDrag = { view, range };
+    if (!view.hasFocus) view.focus();
+    if (anchor !== range.anchor || head !== range.head) view.dispatch({ selection: range, userEvent: 'select.table' });
+  };
+  let on = !cell;
+  if (on) { down.preventDefault(); select(); }
+  const doc = wrapper.ownerDocument;
+  const move = ev => {
+    if (!(ev.buttons & 1)) return end();
+    if (!on && cell.contains(doc.elementFromPoint(ev.clientX, ev.clientY))) return;
+    on = true;
+    ev.preventDefault();
+    select(ev);
+  };
+  const noNative = ev => { if (on) ev.preventDefault(); };
+  const end = () => {
+    doc.removeEventListener('mousemove', move, true);
+    doc.removeEventListener('mouseup', end, true);
+    doc.removeEventListener('selectstart', noNative, true);
+    const drag = tableDrag;
+    setTimeout(() => { if (tableDrag === drag) tableDrag = null; }, 80);   // son selectionchange gecikmeli gelir
+  };
+  doc.addEventListener('mousemove', move, true);
+  doc.addEventListener('mouseup', end, true);
+  doc.addEventListener('selectstart', noNative, true);
+}
+
+// Fareyle seçim tablonun yarısında bitmez: ucu tabloya değdiyse tablo bütünüyle seçilir.
+const wholeTableSelection = EditorState.transactionFilter.of(tr => {
+  if (tableDrag && tr.selection && !tr.docChanged && tr.startState === tableDrag.view.state && !tr.isUserEvent('select.table'))
+    return [tr, { selection: tableDrag.range, sequential: true }];
+  if (!tr.selection || tr.docChanged || !tr.isUserEvent('select.pointer')) return tr;
+  const { tables, decorations } = tr.startState.field(tableField);
+  const shown = tables.filter(t => {
+    let hit = false;
+    decorations.between(t.from, t.to, from => { if (from === t.from) hit = true; });
+    return hit;
+  });
+  const { anchor, head } = tr.selection.main;
+  const next = wholeTableDrag(shown, anchor, head);
+  return next === head ? tr : [tr, { selection: { anchor, head: next }, sequential: true }];
+});
+
+// Tablonun hemen altında Backspace / hemen üstünde Delete: önce tabloyu seç, ikinci basış siler.
+const selectTableBeside = after => view => {
+  const { head, empty } = view.state.selection.main;
+  if (!empty) return false;
+  const table = view.state.field(tableField).tables.find(t => after ? t.to + 1 === head : t.from - 1 === head);
+  if (!table) return false;
+  view.dispatch({ selection: { anchor: table.from, head: table.to }, scrollIntoView: true });
+  return true;
+};
+
 // ---------- tablo menüsü (sağ tık) ----------
 let tableMenuEl = null;
 
 function closeTableMenu() {
   if (tableMenuEl) tableMenuEl.hidden = true;
 }
-
-const mdEsc = s => s.replace(/[\\|]/g, '\\$&');
-const mdRow = cells => '| ' + cells.map(mdEsc).join(' | ') + ' |';
 
 function showTableMenu(view, tw, x, y, r, k) {
   closeTableMenu();
@@ -622,7 +716,7 @@ function showTableMenu(view, tw, x, y, r, k) {
     view.dom.addEventListener('scroll', closeTableMenu, true);
   }
   const items = [
-    { label: 'Üstüne satır ekle', run: () => tableRowOp(view, tw, r, 'above') },
+    { label: 'Üstüne satır ekle', disabled: r === 0, run: () => tableRowOp(view, tw, r, 'above') },
     { label: 'Altına satır ekle', run: () => tableRowOp(view, tw, r, 'below') },
     { label: 'Satırı sil', disabled: r === 0 || n <= 1, run: () => tableRowOp(view, tw, r, 'del') },
     { sep: true },
@@ -656,20 +750,14 @@ function showTableMenu(view, tw, x, y, r, k) {
 function tableRowOp(view, tw, r, kind) {
   const doc = view.state.doc;
   const cols = tw.rows[0].length;
-  const n = tw.rows.length;
   const first = tw.first;
   const rowLine = i => first + (i === 0 ? 0 : i + 1);
   const blank = mdRow(Array(cols).fill(''));
   let change;
   if (kind === 'above') {
-    // Başlığın üstüne yapısal olarak eklenemez: ilk gövde satırı olur.
-    const line = doc.line(r === 0 ? first + 1 : rowLine(r));
-    change = r === 0
-      ? { from: line.to, insert: '\n' + blank }
-      : { from: line.from, insert: blank + '\n' };
+    change = { from: doc.line(rowLine(r)).from, insert: blank + '\n' };
   } else if (kind === 'below') {
-    // Yalnız başlık varsa (n===1) ekleme ayraçtan sonraya, yoksa en son satırdan sonraya.
-    const line = doc.line(r === 0 ? (n > 1 ? rowLine(n - 1) : first + 1) : rowLine(r));
+    const line = doc.line(r === 0 ? first + 1 : rowLine(r));
     change = { from: line.to, insert: '\n' + blank };
   } else {
     const line = doc.line(rowLine(r));
@@ -699,72 +787,17 @@ function tableColOp(view, tw, k, kind, dir) {
   view.dispatch({ changes, scrollIntoView: true });
 }
 
-function pipeParts(text) {
-  if (!text.includes('|')) return null;
-  const parts = [];
-  let start = 0;
-  for (let i = 0; i <= text.length; i++) {
-    if (text[i] === '\\' && (text[i + 1] === '|' || text[i + 1] === '\\')) {
-      i++;
-    } else if (i === text.length || text[i] === '|') {
-      const raw = text.slice(start, i);
-      const from = start + raw.length - raw.trimStart().length;
-      const to = Math.max(from, start + raw.trimEnd().length);
-      parts.push({ from, to, text: raw.trim().replace(/\\([\\|])/g, '$1') });
-      start = i + 1;
-    }
-  }
-  if (parts[0].text === '') parts.shift();
-  if (parts.at(-1)?.text === '') parts.pop();
-  return parts.length >= 2 ? parts : null;
-}
-
-function pipeCells(text) {
-  return pipeParts(text)?.map(part => part.text) ?? null;
-}
-
-function readTables(doc) {
-  const tables = [];
-  let fence;
-  for (let n = 1; n < doc.lines; n++) {
-    const line = doc.line(n);
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.text);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      continue;
-    }
-    if (fence || /^( {4}|\t)/.test(line.text)) continue;
-    const header = pipeCells(line.text);
-    if (!header) continue;
-    const separator = pipeCells(doc.line(n + 1).text);
-    if (separator?.length !== header.length || !separator.every(cell => /^:?-{3,}:?$/.test(cell))) continue;
-    const rows = [header];
-    let end = doc.line(++n).to;
-    while (n < doc.lines) {
-      const next = doc.line(n + 1);
-      const cells = pipeCells(next.text);
-      if (cells?.length !== header.length) break;
-      rows.push(cells);
-      end = next.to;
-      n++;
-    }
-    tables.push({ from: line.from, to: end, rows });
-  }
-  return tables;
-}
-
 function tableDecorations(state, tables) {
-  const { from, to } = state.selection.main;
+  const { main } = state.selection;
   const hits = state.field(hitField);
   const key = state.facet(docKeyFacet) || '';
   return Decoration.set(tables.flatMap((table, ti) => {
-    // imleç tablonun kenarına değse bile kaynağı göster (ok tuşlarıyla girilebilsin)
-    if (from <= table.to && to >= table.from) return [];
+    const mode = tableMode(table, main.from, main.to);
+    if (mode === 'source') return [];
     let hasHit = false;
     hits.between(table.from, table.to, () => { hasHit = true; return false; });
     if (hasHit) return [];
-    return [Decoration.replace({ block: true, widget: new TableWidget(table.rows, `${key}#${ti}`) }).range(table.from, table.to)];
+    return [Decoration.replace({ block: true, widget: new TableWidget(table.rows, `${key}#${ti}`, mode === 'selected') }).range(table.from, table.to)];
   }));
 }
 
@@ -892,10 +925,6 @@ export function createEditor(parent, opts) {
     theme,
     docKeyFacet.of(opts.docKey || ''),
     hitField,
-    tableField,
-    ViewPlugin.fromClass(class {
-      update(u) { if (u.docChanged) closeTableMenu(); }
-    }),
     EditorState.allowMultipleSelections.of(false),
     EditorView.contentAttributes.of({ spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' }),
     Prec.highest(keymap.of(Object.entries(opts.keys || {}).map(([key, run]) => ({ key, run: () => (run(), true) })))),
@@ -910,6 +939,22 @@ export function createEditor(parent, opts) {
     }),
   ];
   if (opts.md) {
+    ext.push(tableField, wholeTableSelection, Prec.high(keymap.of([
+      { key: 'Backspace', run: selectTableBeside(true) },
+      { key: 'Delete', run: selectTableBeside(false) },
+    ])), keymap.of([{ key: 'Escape', run(view) {
+      const { state } = view;
+      const { head, empty } = state.selection.main;
+      if (!empty || state.field(hitField).size) return false;
+      const table = state.field(tableField).tables.find(t => head >= t.from && head <= t.to);
+      if (!table) return false;
+      const anchor = table.to < state.doc.length ? table.to + 1 : Math.max(0, table.from - 1);
+      view.dispatch({ selection: { anchor }, scrollIntoView: true });
+      return true;
+    } }]), ViewPlugin.fromClass(class {
+      update(u) { if (u.docChanged) closeTableMenu(); }
+      destroy() { closeTableMenu(); }
+    }));
     ext.push(noteMarkdown({ codeLanguages }), syntaxHighlighting(style), livePreview(opts), headingFold);
   }
   const view = new EditorView({ parent, state: opts.state ?? EditorState.create({ doc: opts.doc, extensions: ext }) });

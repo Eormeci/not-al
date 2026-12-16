@@ -309,9 +309,11 @@ fn import_and_attachments_go_to_the_right_place() {
     let t = Tmp::new();
     let src = t.write("dış/rapor.pdf", "%PDF");
     let n = t.s("notlar");
-    assert_eq!(block_on(import_file(src.clone(), n.clone())).unwrap(), t.s("notlar/rapor.pdf"));
-    assert_eq!(block_on(import_file(src, n.clone())).unwrap(), t.s("notlar/rapor 1.pdf"));
-    assert!(block_on(import_file(t.s("dış"), n.clone())).unwrap_err().contains("Klasörler"));
+    assert_eq!(block_on(import_file(src.clone(), n.clone(), false)).unwrap().path, t.s("notlar/rapor.pdf"));
+    assert_eq!(block_on(import_file(src.clone(), n.clone(), false)).unwrap().path, t.s("notlar/rapor 1.pdf"));
+    let attachment = block_on(import_file(src, n.clone(), true)).unwrap();
+    assert_eq!(attachment.path, t.s("notlar/ekler/rapor.pdf"));
+    assert!(!attachment.dir);
     let img = block_on(save_attachment(n, "resim.png".into(), B64.encode([1u8, 2, 3]))).unwrap();
     assert_eq!(img, t.s("notlar/ekler/resim.png"));
     assert_eq!(fs::read(img).unwrap(), [1, 2, 3]);
@@ -561,4 +563,24 @@ fn media_server_ranges_and_refusals() {
     assert!(get("", "/anahtar/yok/yok.mp4").0.starts_with("HTTP/1.1 404"));
     let (h, b) = http(addr, &format!("HEAD /anahtar/{path} HTTP/1.1\r\n\r\n"));
     assert!(h.contains("Content-Length: 10") && b.iter().all(|&x| x == 0));
+}
+
+#[test]
+fn import_folder_preserves_files_skips_links_and_never_merges() {
+    let t = Tmp::new();
+    t.write("dış/Alt/İş.md", "yeni");
+    t.write("dış/.cop/a.txt", "çöp");
+    t.write("notlar/dış/Alt/İş.md", "eski");
+    symlink(t.p("notlar"), t.p("dış/bağ")).unwrap();
+    let folder = block_on(import_file(t.s("dış"), t.s("notlar"), true)).unwrap();
+    assert!(folder.dir);
+    assert_eq!(folder.path, t.s("notlar/dış 1"));
+    assert_eq!(fs::read_to_string(t.p("notlar/dış 1/Alt/İş.md")).unwrap(), "yeni");
+    assert_eq!(fs::read_to_string(t.p("notlar/dış/Alt/İş.md")).unwrap(), "eski");
+    assert!(t.p("dış/Alt/İş.md").exists());
+    assert!(!t.p("notlar/dış 1/bağ").exists());
+    assert!(!t.p("notlar/dış 1/.cop").exists());
+    assert!(!t.p("notlar/.not-al-import").exists());
+    assert!(block_on(import_file(t.s("dış"), t.s("dış/Alt"), false)).is_err());
+    assert!(block_on(import_file(t.s("dış"), t.s("dış"), true)).is_err());
 }

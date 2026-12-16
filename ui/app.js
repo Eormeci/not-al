@@ -1,7 +1,7 @@
 // Not Al — arayüz. Framework yok, sadece düz JS.
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
-import { HIGHLIGHT, KIND, base, csvDoc, csvText, dirname, esc, ext, headingsOf, low, parseQuery, resolve, slug, wikiHref, wikify } from './lib.js';
+import { HIGHLIGHT, KIND, addPlan, base, csvDoc, csvText, dayKey, dirname, esc, ext, headingsOf, keyDate, low, mdLink, mdPath, mdRow, monthDays, parsePlanInput, parsePlans, parseQuery, removePlan, resolve, slug, untilPlan, wikiHref, wikify } from './lib.js';
 import { createEditor, calloutOf } from './vendor/editor.js';
 
 const T = window.__TAURI__;
@@ -29,21 +29,21 @@ const focusedView = () => focusedPane().viewEl;
 const paneNotes = () => panes.map(p => p.note).filter(Boolean);
 const paneOf = note => panes.find(p => p.note === note) || null;
 
-// dosya ikonları: köşesi kıvrık sayfa + içinde türü anlatan küçük bir çizim (24'lük kutu)
-const PAGE = '<path class="pg" d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>';
-const FILE_GLYPH = {
-  md: '<path d="M8 17.5v-5l2 2.5 2-2.5v5M15.5 12.5v5m-1.6-1.6 1.6 1.6 1.6-1.6"/>',
-  txt: '<path d="M8.5 12.5h7M8.5 15.5h7M8.5 18h4"/>',
-  pdf: '<path d="M8.5 12.5h7M8.5 15h7M8.5 17.5h7"/><path d="M8.5 10h2.5"/>',
-  docx: '<path d="M8 12l1.4 6 2.6-5 2.6 5 1.4-6"/>',
-  csv: '<path d="M8 11.5h8v7H8zM8 15h8M12 11.5v7"/>',
-  sheet: '<path d="M8 11.5h8v7H8zM8 15h8M12 11.5v7"/>',
-  html: '<path d="M10 12.5 8 15l2 2.5M14 12.5l2 2.5-2 2.5"/>',
-  img: '<circle cx="9.6" cy="12.4" r="1.2"/><path d="M19 17l-3.5-3.5L9 20"/>',
-  video: '<path class="fill" d="M10 11.8v6.4l5-3.2z"/>',
+// ağaç ikonları: çerçevesiz, türü anlatan renkli çizgi şekil (24'lük kutu)
+const ICON = {
+  dir: '<path d="M2.5 7a2 2 0 0 1 2-2h4.6l2.4 2.6h8a2 2 0 0 1 2 2v7.9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z"/>',
+  md: '<path d="M2.5 17V7L7 12.2 11.5 7v10M18 7v10m-3.5-3.5L18 17l3.5-3.5"/>',
+  txt: '<path d="M4 6h16M4 12h16M4 18h9"/>',
+  pdf: '<path d="M5 18V6a3 3 0 0 1 3-3h11v18H8a3 3 0 0 1 0-6h11"/>',
+  docx: '<path d="M3 6l4 12 5-11 5 11 4-12"/>',
+  csv: '<path d="M4 6h3M10.5 6h3M17 6h3M4 12h3M10.5 12h3M17 12h3M4 18h3M10.5 18h3M17 18h3"/>',
+  sheet: '<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 10h17M10 4v16"/>',
+  html: '<path d="M7.5 7l-5 5 5 5M16.5 7l5 5-5 5M13.8 5l-3.6 14"/>',
+  img: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="M21 16l-5-5L7 20"/>',
+  video: '<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path class="fill" d="M10 9.2v5.6l4.8-2.8z"/>',
 };
-const fileIcon = kind => `<svg viewBox="0 0 24 24">${PAGE}${FILE_GLYPH[kind]}</svg>`;
-const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
+const treeIcon = kind => `<svg viewBox="0 0 24 24">${ICON[kind]}</svg>`;
+
 
 // ---------- yardımcılar ----------
 const store = {
@@ -134,10 +134,11 @@ async function loadTree() {
 let treeReload = 0;
 const vaultChanges = T.event.listen('vault-changed', () => {
   clearTimeout(treeReload);
-  treeReload = setTimeout(() => loadTree().catch(() => {}), 250);
+  treeReload = setTimeout(() => { loadTree().catch(() => {}); refreshCalendar(); }, 250);
 });
 addEventListener('focus', () => {
   if (root) loadTree().catch(() => {});
+  refreshCalendar();
   (async () => {
     for (const note of paneNotes()) await syncFromDisk(note);
   })().catch(() => {});
@@ -191,11 +192,9 @@ function row(e, depth, isOpen) {
   const x = ext(e.name);
   const icon = document.createElement('span');
   icon.className = 'tree-icon';
-  if (!e.dir) {
-    const kind = KIND[x] || 'txt';
-    icon.dataset.kind = kind;
-    icon.innerHTML = fileIcon(kind);
-  }
+  const kind = e.dir ? 'dir' : KIND[x] || 'txt';
+  icon.dataset.kind = kind;
+  icon.innerHTML = treeIcon(kind);
   icon.setAttribute('aria-hidden', 'true');
   const label = document.createElement('span');
   label.className = 'row-label';
@@ -649,6 +648,8 @@ async function setRoot(dir) {
     if (root === dir) await invoke('watch_vault', { root: dir });
   } catch (err) { console.warn('izleme:', err); }
   await loadTree();
+  setupReminders(dir);
+  refreshCalendar();
 }
 
 // ---------- kaydetme ----------
@@ -687,6 +688,7 @@ function flushNote(note) {
       say('Kaydedilemedi: ' + e, 0);
     } finally {
       if (queuedSaves.get(path) === save) queuedSaves.delete(path);
+      if (path === calPath()) refreshCalendar();
     }
   });
   return pendingWrite;
@@ -860,6 +862,7 @@ function disposePane(p) {
   if (!note) return;
   closeSheetMenu();
   flushNote(note);
+  clearTimeout(note.previewTimer);
   note.stopPdf?.();
   note.stopVideo?.();
   note.pdf?.destroy();
@@ -999,7 +1002,9 @@ const stateFor = (tab, text) => {
 // ve bizde kaydedilmemiş değişiklik yoksa diskten yeniden yükle.
 async function syncFromDisk(note) {
   if (!note?.ready || !['md', 'txt', 'csv'].includes(note.kind)) return;
-  const busy = () => pendingNotes.has(note) || queuedSaves.has(note.path) || failedSaves.has(note.path);
+  const before = note.text;
+  const busy = () => note.text !== before || queuedSaves.has(note.path) || failedSaves.has(note.path)
+    || paneNotes().some(n => n.path === note.path && pendingNotes.has(n));
   if (busy()) return;
   let disk;
   try { disk = await invoke('read_text', { path: note.path }); } catch { return; }
@@ -1563,18 +1568,24 @@ function mountEditor(note, host, state) {
       const source = paneNotes().find(candidate => candidate?.ed?.view === editorView);
       if (!source || source.syncing) return;
       source.text = text;
-      const other = paneNotes().find(n => n !== source && n.path === source.path);
-      if (other) {
+      for (const other of paneNotes()) {
+        if (other === source || other.path !== source.path) continue;
         clearTimeout(pendingNotes.get(other));
         pendingNotes.delete(other);
         other.syncing = true;
         try {
           other.ed?.syncChanges(changes);
           other.text = other.ed?.state.doc ?? text;
+          if (other.tab.preview && !other.editing && other.kind === 'md') {
+            clearTimeout(other.previewTimer);
+            other.previewTimer = setTimeout(() => {
+              if (paneOf(other) && !other.editing) renderPreview(other, other.pane.viewEl).catch(e => say(String(e), 0));
+            }, 200);
+          }
         } finally { other.syncing = false; }
       }
       for (const p of panes) for (const tab of p.tabs) {
-        if (tab.path === source.path && tab !== source.tab && tab !== other?.tab) delete tab.editorState;
+        if (tab.path === source.path && tab !== source.tab) delete tab.editorState;
       }
       scheduleSave(source);
       refind(true);
@@ -1616,8 +1627,7 @@ function mountEditor(note, host, state) {
 
 function imgSrc(dir, url) {
   if (/^(https?|data|asset):/i.test(url)) return url;
-  let p;
-  try { p = decodeURI(url); } catch { p = url; }
+  const p = mdPath(url);
   return fileSrc(p.startsWith('/') ? p : findFile(resolve(dir, p)) || resolve(dir, p));
 }
 
@@ -1626,9 +1636,7 @@ function openHref(dir, href, page = null) {
   if (href.startsWith('#')) return page ? scrollToAnchor(page, href.slice(1)) : jumpToHeading(href.slice(1));
   if (/^(https?|mailto):/i.test(href)) return invoke('plugin:opener|open_url', { url: href });
   if (/^[a-z][\w+.-]*:/i.test(href)) return say('Bu bağlantı açılamaz: ' + href);
-  let p;
-  try { p = decodeURI(href); } catch { p = href; }
-  followLink(dir, p);
+  followLink(dir, href, true);
 }
 
 
@@ -1697,8 +1705,13 @@ async function showPreview(note = focusedNote(), surface = focusedView()) {
   note.ed = null;
   fmtEl.hidden = true;
   note.pane.modeBtn.textContent = 'Düzenle';
-  const html = await invoke('render_md', { src: wikify(note.text.toString()) });
-  if (!paneOf(note) || note.pane.note !== note || note.editing) return;
+  await renderPreview(note, surface);
+}
+
+async function renderPreview(note, surface) {
+  const text = note.text;
+  const html = await invoke('render_md', { src: wikify(text.toString()) });
+  if (!paneOf(note) || note.editing || note.text !== text) return;
   const d = document.createElement('div');
   d.className = 'doc mdprev';
   d.append(safeHtml(html));
@@ -1814,9 +1827,10 @@ const allDirs = (list = tree, acc = new Set([root])) => {
   return acc;
 };
 
-async function followLink(dir, link) {
+async function followLink(dir, link, encoded = false) {
   const hash = link.indexOf('#');
-  const href = hash < 0 ? link : link.slice(0, hash);
+  const path = hash < 0 ? link : link.slice(0, hash);
+  const href = encoded ? mdPath(path) : path;
   const anchor = hash < 0 ? '' : link.slice(hash + 1);
   if (!href) return jumpToHeading(anchor);
   const abs = resolve(dir, href);
@@ -1990,7 +2004,10 @@ const FMT = {
     const txt = t || 'bağlantı';
     replace(ta, a, b, `[${txt}](https://)`, a + txt.length + 3, a + txt.length + 11);
   },
-  table: ta => block(ta, '| Başlık | Başlık |\n| --- | --- |\n|  |  |\n|  |  |', 2, 6, true),
+  table: ta => {
+    const table = '| Başlık | Başlık |\n| --- | --- |\n|  |  |\n|  |  |';
+    block(ta, table, table.length + 1, 0, true);
+  },
   hr: ta => block(ta, '---', 0, 0, true),
 };
 
@@ -2036,12 +2053,6 @@ window.addEventListener('blur', hideFmt);
 workspace.addEventListener('scroll', hideFmt, true);
 
 
-function mdLink(abs, path = focusedNote().path) {
-  const dir = dirname(path);
-  const rel = abs.startsWith(dir + '/') ? abs.slice(dir.length + 1) : abs;
-  return IMG.test(abs) ? `![](<${rel}>)` : `[${base(abs)}](<${rel}>)`;
-}
-
 // Tablo yalnız Markdown notunda ve kod bloğunun dışında tabloya çevrilir.
 function tableTarget(ta) {
   if (focusedNote()?.kind !== 'md') return false;
@@ -2084,8 +2095,7 @@ function isRectangularTable(rows) {
 }
 
 function pasteTable(ta, rows) {
-  const row = cells => '| ' + cells.map(cell => cell.trim().replace(/\s*\n\s*/g, ' ')
-    .replaceAll('\\', '\\\\').replaceAll('|', '\\|')).join(' | ') + ' |';
+  const row = cells => mdRow(cells.map(cell => cell.trim().replace(/\s*\n\s*/g, ' ')));
   const lines = [row(rows[0]), row(rows[0].map(() => '---')), ...rows.slice(1).map(row)];
   const { selectionStart, selectionEnd } = ta;
   const prefix = selectionStart === 0 ? '' : '\n\n';
@@ -2811,34 +2821,69 @@ function enableColumnResize(table, key = '') {
 
 
 // ---------- sürükle-bırak ----------
-T.webview.getCurrentWebview().onDragDropEvent(async ev => {
-  const p = ev.payload;
-  if (p.type === 'enter' || p.type === 'over') return document.body.classList.add('drop');
-  document.body.classList.remove('drop');
-  if (p.type !== 'drop' || !p.paths?.length) return;
+// Wry, GTK'nın pencere içindeki mantıksal koordinatlarını doğrudan iletir.
+function externalTarget({ x, y }) {
+  const el = document.elementFromPoint(x, y);
+  if (sideEl.contains(el)) {
+    const row = el.closest('#tree .row');
+    const dir = row ? (row.dataset.dir ? row.dataset.path : dirname(row.dataset.path)) : root;
+    return { dir, highlight: treeRows?.get(dir) || vaultDrop };
+  }
+  const pane = panes.find(p => p.el.contains(el)) ?? focusedPane();
+  const note = pane.note;
+  const editor = note?.kind === 'md' && note.editing && pane.viewEl.contains(el) ? note.ed : null;
+  return { pane, note, editor, dir: note ? dirname(note.path) : targetDir(), highlight: pane.viewEl };
+}
+
+let dropHighlight;
+T.webview.getCurrentWebview().onDragDropEvent(async ({ payload: p }) => {
+  const target = p.position && root ? externalTarget(p.position) : null;
+  if (dropHighlight !== target?.highlight) dropHighlight?.classList.remove('drop-target');
+  dropHighlight = target?.highlight;
+  if (p.type === 'enter' || p.type === 'over') {
+    dropHighlight?.classList.add('drop-target');
+    return;
+  }
+  dropHighlight?.classList.remove('drop-target');
+  dropHighlight = null;
+  if (p.type !== 'drop' || !p.paths?.length || !target) return;
+  const { pane, note, editor, dir } = target;
+  const vault = root;
+  const doc = editor?.state.doc;
+  const at = editor?.selectionStart;
+  const links = [], failed = [];
+  let last, copied = 0;
   try {
-    const note = focusedNote();
-    const editor = note?.kind === 'md' && note.editing ? note.ed : null;
-    const dir = targetDir();
-    let last = null;
-    const failed = [];
     for (const src of p.paths) {
+      if (vault !== root) return;
       try {
-        if (editor && ext(src) !== 'csv') {
-          const abs = await invoke('import_file', { src, dir: dirname(note.path) + '/ekler' });
-          if (note.ed === editor) insert(editor, mdLink(abs, note.path) + '\n');
-        } else {
-          last = await invoke('import_file', { src, dir });
-        }
-      } catch (e) { failed.push(String(e)); }
+        const item = await invoke('import_file', { src, dir, attachment: !!editor });
+        if (item.dir) openDirs.add(item.path);
+        else if (editor) links.push(mdLink(item.path, note.path));
+        else last = item.path;
+        copied++;
+      } catch (e) { failed.push(base(src) + ': ' + e); }
     }
+    if (vault !== root) return;
+    if (copied && dir !== root) openDirs.add(dir);
+    store.set('openDirs', JSON.stringify([...openDirs]));
     await loadTree();
-    if (note?.ed === editor) editor?.refresh();
-    if (last && (!ext(last) || KIND[ext(last)])) await openFile(last);
-    else if (last && !failed.length) say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
-    if (failed.length) say(failed.join(' · '), 0);   // dosya açılınca silinmesin diye en sonda
+    if (vault !== root) return;
+    if (copied) renderTree();
+    if (links.length) {
+      if (pane.note === note && note.ed === editor && editor.state.doc === doc) {
+        focusPane(pane.i);
+        replace(editor, at, at, links.join('\n') + '\n');
+        editor.refresh();
+      } else failed.push('Not değişti. Dosyalar ekler klasörüne kopyalandı, bağlantı eklenmedi.');
+    } else if (last && pane && pane.note === note && (!ext(last) || KIND[ext(last)])) {
+      focusPane(pane.i);
+      await openInPane(pane, last);
+    } else if (last && ext(last) && !KIND[ext(last)]) say('Kopyalandı (bu tür dosya listede gösterilmiyor)');
+    else if (copied) say(copied + ' öğe kopyalandı');
+    if (failed.length) say(failed.join(' · '), 0);
   } catch (e) { say(String(e), 0); }
-});
+}).catch(e => say('Sürükle-bırak başlatılamadı: ' + e, 0));
 
 
 // ---------- Ctrl+F: açık dosyada arama ----------
@@ -3151,6 +3196,7 @@ let gsSeq = 0, gsTimer = 0;
 function openGlobalSearch() {
   setSideCollapsed(false);
   setOutlineShown(false);
+  setCalendarShown(false);
   document.body.classList.add('gsearch');
   gsEl.hidden = false;
   const ta = edOf();
@@ -3360,26 +3406,24 @@ gresEl.addEventListener('click', ev => {
 });
 
 // ---------- ana hat (Ctrl+Shift+O) ----------
-const outlineEl = $('#outline'), olistEl = $('#olist'), olTitleEl = $('#ol-title'), outlineBtn = $('#outline-btn');
+const outlineEl = $('#outline'), olistEl = $('#olist'), olTitleEl = $('#ol-title'), outlineBtns = document.querySelectorAll('[data-outline]');
 let outlineHeads = [];      // [{ level, text, pos }]
 let outlineTimer = 0;
 
 
 function setOutlineShown(on) {
   outlineEl.hidden = !on;
-  document.body.classList.toggle('outline', on);
-  outlineBtn.setAttribute('aria-pressed', String(on));
+  for (const b of outlineBtns) b.setAttribute('aria-pressed', String(on));
   store.set('outline', on ? '1' : '0');
   if (on) {
+    setCalendarShown(false);
     if (!gsEl.hidden) { ++gsSeq; gsEl.hidden = true; document.body.classList.remove('gsearch'); }
     renderOutline();
   }
 }
 
 function toggleOutline() {
-  const on = outlineEl.hidden || document.body.classList.contains('noside');
-  setSideCollapsed(false);
-  setOutlineShown(on);
+  setOutlineShown(outlineEl.hidden);
 }
 
 function refreshOutline(delay = 0) {
@@ -3447,7 +3491,8 @@ olistEl.addEventListener('click', ev => {
     el?.scrollIntoView({ block: 'start' });
   }
 });
-outlineBtn.onclick = toggleOutline;
+outlineBtns.forEach((b, i) => { b.onclick = () => { focusPane(i); toggleOutline(); }; });
+$('#ol-close').onclick = () => setOutlineShown(false);
 
 function toggleFoldAll() {
   const ta = edOf();
@@ -3455,6 +3500,210 @@ function toggleFoldAll() {
   // en az bir katlı başlık varsa hepsini aç, yoksa hepsini katla
   if (ta.view.dom.querySelector('.cm-fold-closed')) ta.unfoldAll(); else ta.foldAll();
 }
+
+// ---------- takvim (Ctrl+Shift+T) ----------
+// Planlar kasadaki Takvim.md'de durur. Masaüstü uyarılarını systemd zamanlayıcısı verir (takvim.rs).
+const calEl = $('#calendar'), calGridEl = $('#cal-grid'), calListEl = $('#cal-list'), calInEl = $('#cal-in'), calMsgEl = $('#cal-msg'), calBtn = $('#cal-btn');
+const calPath = () => root + '/Takvim.md';
+let plans = [];
+let calDay = dayKey(new Date());     // seçili gün
+let calMonth = calDay.slice(0, 7);   // görünen ay
+let calEdit = null;                  // düzenlenen plan
+let calGone = null;                  // son silinen plan (geri al)
+let calTimer = 0, calSeq = 0;
+
+const setupReminders = dir => invoke('calendar_setup', { root: dir })
+  .catch(e => say('Takvim uyarıları kurulamadı: ' + e, 0));
+
+function setCalendarShown(on) {
+  calEl.hidden = !on;
+  document.body.classList.toggle('calendar', on);
+  calBtn.setAttribute('aria-pressed', String(on));
+  clearInterval(calTimer);
+  if (!on) return;
+  setOutlineShown(false);
+  if (!gsEl.hidden) { ++gsSeq; gsEl.hidden = true; document.body.classList.remove('gsearch'); }
+  calTimer = setInterval(renderCalendar, 30000);   // "12 dk" yazıları; yalnız panel açıkken
+  calTo(dayKey(new Date()));
+  refreshCalendar();
+}
+
+function toggleCalendar() {
+  const on = calEl.hidden || document.body.classList.contains('noside');
+  setSideCollapsed(false);
+  setCalendarShown(on);
+  if (on) calInEl.focus();
+}
+
+// Açık ve kaydedilmemiş olabilir: önce düzenleyicideki metin.
+async function calText() {
+  const path = calPath();
+  const open = paneNotes().find(n => n.path === path && n.ed);
+  if (open) return open.ed.value;
+  if (!flat().includes(path)) {
+    await loadTree();
+    if (!flat().includes(path)) return '';
+  }
+  return invoke('read_text', { path });
+}
+
+async function refreshCalendar() {
+  if (calEl.hidden || !root) return;
+  const seq = ++calSeq;
+  let text;
+  try { text = await calText(); } catch (e) { if (seq === calSeq) calSay('Takvim okunamadı: ' + e); return; }
+  if (seq !== calSeq) return;
+  plans = parsePlans(text);
+  renderCalendar();
+}
+
+function calSay(msg) { calMsgEl.textContent = msg; calMsgEl.hidden = !msg; }
+
+// Değişiklikler sırayla, her seferinde dosyanın güncel hâline uygulanır.
+let calQueue = Promise.resolve();
+function changeCalendar(fn) {
+  const job = calQueue.then(async () => {
+    const path = calPath(), dir = root;
+    await flush();
+    if (failedSaves.has(path)) throw new Error('Takvim.md kaydedilemiyor');
+    const text = await calText();
+    const next = fn(text);
+    const open = paneNotes().find(n => n.path === path && n.ed);
+    if (open) {
+      open.ed.view.dispatch({ changes: { from: 0, to: open.ed.value.length, insert: next }, userEvent: 'input.calendar' });
+      await flush();
+      if (failedSaves.has(path)) throw new Error('Takvim.md kaydedilemedi');
+    } else {
+      await invoke('write_text', { path, content: next });
+      for (const note of paneNotes()) if (note.path === path) await syncFromDisk(note);
+    }
+    if (!text) await loadTree();
+    await setupReminders(dir);
+    await refreshCalendar();
+  });
+  calQueue = job.catch(() => {});
+  return job;
+}
+
+function calTo(day) {
+  calDay = day;
+  calMonth = day.slice(0, 7);
+  calEdit = null;
+  calInEl.value = '';
+  calSay('');
+  renderCalendar();
+}
+
+function calShift(d) {
+  const [y, m] = calMonth.split('-').map(Number);
+  calMonth = dayKey(new Date(y, m - 1 + d, 1)).slice(0, 7);
+  renderCalendar();
+}
+
+function renderCalendar() {
+  if (calEl.hidden) return;
+  calToday();
+  const [y, m] = calMonth.split('-').map(Number);
+  $('#cal-title').textContent = new Date(y, m - 1, 1).toLocaleDateString('tr', { month: 'long', year: 'numeric' });
+  const today = dayKey(new Date()), busy = new Set(plans.map(p => p.day));
+  calGridEl.innerHTML = ['Pt', 'Sa', 'Ça', 'Pe', 'Cu', 'Ct', 'Pz'].map(d => `<span>${d}</span>`).join('')
+    + monthDays(y, m - 1).map(k => {
+      const cls = [k.slice(0, 7) !== calMonth && 'out', k === today && 'today', k === calDay && 'sel', busy.has(k) && 'busy'].filter(Boolean).join(' ');
+      return `<button data-day="${k}" class="${cls}" aria-pressed="${k === calDay}">${+k.slice(8)}</button>`;
+    }).join('');
+  renderPlans();
+}
+
+const planRow = (p, now, withDay) => {
+  const left = untilPlan(p, now);
+  const day = withDay ? keyDate(p.day).toLocaleDateString('tr', { day: 'numeric', month: 'short' }) + ' ' : '';
+  return `<div class="cal-plan${left ? '' : ' past'}${p.raw === calEdit?.raw ? ' edit' : ''}" data-i="${plans.indexOf(p)}" title="${esc(p.text)}">
+    <button class="cal-open"><span class="t">${day}${p.time || (withDay ? '' : 'gün boyu')}</span><span class="x">${esc(p.text)}</span>${left && (withDay || p.time) ? `<small>${left}</small>` : ''}</button>
+    ${withDay ? '' : '<button class="cal-del" title="Planı sil" aria-label="Planı sil">×</button>'}</div>`;
+};
+
+function renderPlans() {
+  if (calEl.hidden) return;
+  const now = new Date();
+  $('#cal-day').textContent = keyDate(calDay).toLocaleDateString('tr', { day: 'numeric', month: 'long', weekday: 'long' });
+  const mine = plans.filter(p => p.day === calDay);
+  const next = plans.filter(p => p.day !== calDay && untilPlan(p, now)).slice(0, 5);
+  calListEl.innerHTML = (mine.map(p => planRow(p, now, false)).join('') || '<div class="cal-empty">Bu gün için plan yok.</div>')
+    + (calGone ? `<button id="cal-undo">Geri al: ${esc(calGone.text)}</button>` : '')
+    + (next.length ? '<div class="cal-sub">Yaklaşan</div>' + next.map(p => planRow(p, now, true)).join('') : '');
+}
+
+// simgede bugünün günü yazar
+const calToday = () => { calBtn.firstElementChild.textContent = new Date().getDate(); };
+calToday();
+addEventListener('focus', calToday);
+calBtn.onclick = toggleCalendar;
+$('#cal-prev').onclick = () => calShift(-1);
+$('#cal-next').onclick = () => calShift(1);
+$('#cal-title').onclick = () => calTo(dayKey(new Date()));
+calGridEl.addEventListener('click', ev => {
+  const day = ev.target.closest('[data-day]')?.dataset.day;
+  if (!day) return;
+  // plan düzenlenirken başka güne tıklamak onu o güne taşır (Enter ile kaydedilir)
+  if (calEdit) { calDay = day; calMonth = day.slice(0, 7); renderCalendar(); } else calTo(day);
+  calInEl.focus();
+});
+calListEl.addEventListener('click', ev => {
+  if (ev.target.closest('#cal-undo')) {
+    const p = calGone;
+    calGone = null;
+    changeCalendar(t => addPlan(t, p)).catch(e => calSay(String(e.message || e)));
+    return;
+  }
+  const p = plans[ev.target.closest('.cal-plan')?.dataset.i];
+  if (!p) return;
+  if (ev.target.closest('.cal-del')) {
+    if (calEdit?.raw === p.raw) { calEdit = null; calInEl.value = ''; }
+    changeCalendar(t => {
+      const next = removePlan(t, p.raw);
+      if (next === null) throw new Error('Plan dosyada bulunamadı');
+      calGone = p;
+      return next;
+    }).catch(e => { calSay(String(e.message || e)); refreshCalendar(); });
+    return;
+  }
+  // tıkla: günü aç, planı kutuda düzenle
+  calTo(p.day);
+  calEdit = p;
+  calInEl.value = (p.time ? p.time + ' ' : '') + p.text;
+  renderPlans();
+  calInEl.focus();
+});
+calInEl.addEventListener('input', () => calSay(''));
+calInEl.addEventListener('keydown', async ev => {
+  if (ev.isComposing) return;
+  if (ev.key === 'Escape') {
+    ev.preventDefault(); ev.stopPropagation();
+    if (calInEl.value || calEdit) calTo(calDay);
+    else { setCalendarShown(false); edOf()?.focus(); }
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    const value = calInEl.value, old = calEdit;
+    try {
+      const p = parsePlanInput(value);
+      if (!p) return;
+      p.day = calDay;
+      // kutu hemen boşalsın: hızlı ikinci Enter aynı planı bir daha eklemesin
+      calInEl.value = '';
+      calEdit = null;
+      await changeCalendar(t => {
+        const rest = old ? removePlan(t, old.raw) : t;
+        if (rest === null) throw new Error('Plan dosyada bulunamadı');
+        return addPlan(rest, p);
+      });
+      calGone = null;
+      renderPlans();
+    } catch (e) {
+      if (!calInEl.value) { calInEl.value = value; calEdit = old; }
+      calSay(String(e.message || e));
+    }
+  }
+});
 
 // ---------- komut paleti (Ctrl+Shift+P) ----------
 const paletteEl = $('#palette'), pqEl = $('#pq'), plistEl = $('#plist');
@@ -3465,12 +3714,13 @@ const fmtCmd = (name, f, key = '', arg) => ({ group: 'Biçim', name, key, when: 
 const COMMANDS = [
   { name: 'Yeni not', key: 'Ctrl+N', run: () => newNote() },
   { name: 'Yeni klasör', run: () => newDir() },
-  { name: 'Dosya ara', key: 'Ctrl+P', run: () => { setSideCollapsed(false); filterEl.focus(); filterEl.select(); } },
+  { name: 'Dosya ara', key: 'Ctrl+P', run: () => { setSideCollapsed(false); setCalendarShown(false); filterEl.focus(); filterEl.select(); } },
   { name: 'Bu dosyada ara', key: 'Ctrl+F', when: hasFile, run: openFind },
   { name: 'Bul ve değiştir', key: 'Ctrl+H', when: hasFile, run: openReplace },
   { name: 'Tüm dosyalarda ara', key: 'Ctrl+Shift+F', run: openGlobalSearch },
   { name: 'Tüm dosyalarda değiştir', run: () => { openGlobalSearch(); if (grRow.hidden) grToggle.click(); } },
   { name: 'Ana hat', key: 'Ctrl+Shift+O', run: toggleOutline },
+  { name: 'Takvim', key: 'Ctrl+Shift+T', run: toggleCalendar },
   { name: 'Düzenle / önizle', key: 'Ctrl+E', when: () => focusedNote()?.kind === 'md', run: () => toggleMode() },
   { name: 'Kenar çubuğunu aç / kapat', key: 'Ctrl+\\', run: () => setSideCollapsed(!document.body.classList.contains('noside')) },
   { group: 'Katlama', name: 'Bu başlığı katla / aç', when: inMd, run: () => edOf().toggleFold() },
@@ -3637,13 +3887,14 @@ document.addEventListener('keydown', ev => {
   if (mod && ev.shiftKey && k === 'f') { ev.preventDefault(); openGlobalSearch(); }
   else if (mod && ev.shiftKey && k === 'p') { ev.preventDefault(); if (paletteEl.hidden) openPalette(); else closePalette(); }
   else if (mod && ev.shiftKey && k === 'o') { ev.preventDefault(); toggleOutline(); }
+  else if (mod && ev.shiftKey && k === 't') { ev.preventDefault(); toggleCalendar(); }
   else if (mod && !ev.shiftKey && k === 'h' && !ev.defaultPrevented) { ev.preventDefault(); openReplace(); }
   else if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
   else if (ev.key === 'Escape' && !fmtEl.hidden) hideFmt();
   else if (ev.key === 'Escape' && !findEl.hidden && !ev.defaultPrevented) closeFind();
   else if (mod && k === 'n') { ev.preventDefault(); newNote().catch(e => say(String(e), 0)); }
   else if (mod && k === 'e') { ev.preventDefault(); toggleMode(); }
-  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); filterEl.focus(); filterEl.select(); }
+  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); setCalendarShown(false); filterEl.focus(); filterEl.select(); }
   else if (mod && ev.key === '\\') { ev.preventDefault(); setSideCollapsed(!document.body.classList.contains('noside')); }
   else if (mod && k === 's') { ev.preventDefault(); flush(); }
   else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace') && !String(getSelection())) { ev.preventDefault(); copyEntry(); }
@@ -3658,7 +3909,9 @@ document.addEventListener('keydown', ev => {
     const direction = ev.key === 'PageUp' || (ev.key === 'Tab' && ev.shiftKey) ? -1 : 1;
     cycleTab(direction);
   }
-  else if (!typing && !ev.defaultPrevented && ev.key === 'F2') renameSelected();
+  // F2, düzenleyici odaktayken de seçili dosyayı yeniden adlandırır; yalnız
+  // gerçek form alanlarında (arama, ad sorma) devre dışı kalır.
+  else if (!ev.defaultPrevented && ev.key === 'F2' && !ev.target.closest?.('input, textarea, select')) renameSelected(selected || focusedNote()?.path);
   else if (!typing && !ev.defaultPrevented && ev.key === 'Delete') trashSelected();
 });
 

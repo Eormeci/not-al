@@ -10,9 +10,9 @@
 <aside id="side">
   <header>
     <span id="vault" title="Klasörü değiştir"></span>
-    <button id="outline-btn" title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
     <button id="collapse-side" title="Kenar çubuğunu kapat (Ctrl+\)" aria-label="Kenar çubuğunu kapat">«</button>
   </header>
+  <button id="cal-btn" title="Takvim (Ctrl+Shift+T)" aria-pressed="false"><span class="cal-ico" aria-hidden="true"></span>Takvim</button>
   <input id="filter" placeholder="Ara…  (Ctrl+P)" spellcheck="false">
   <input id="ask" hidden spellcheck="false">
   <div id="gsearch" hidden>
@@ -27,9 +27,17 @@
     <div id="ginfo"></div>
     <div id="gres"></div>
   </div>
-  <div id="outline" hidden>
-    <div id="ol-title"></div>
-    <nav id="olist" aria-label="Ana hat"></nav>
+  <div id="calendar" hidden>
+    <div class="cal-head">
+      <button id="cal-title" title="Bugüne dön"></button>
+      <button id="cal-prev" title="Önceki ay" aria-label="Önceki ay">‹</button>
+      <button id="cal-next" title="Sonraki ay" aria-label="Sonraki ay">›</button>
+    </div>
+    <div id="cal-grid"></div>
+    <div id="cal-day" class="cal-sub"></div>
+    <input id="cal-in" placeholder="14:30 Toplantı" title="Saat yazmazsan gün boyu plan olur. Enter: kaydet" aria-label="Plan ekle" spellcheck="false" autocomplete="off">
+    <div id="cal-msg" role="status" hidden></div>
+    <div id="cal-list"></div>
   </div>
   <nav id="tree" aria-label="Dosyalar"></nav>
   <div id="grip" title="Genişliği sürükleyerek ayarla (çift tık: sıfırla)"></div>
@@ -54,6 +62,7 @@
       <button id="qx" title="Kapat (Esc)">✕</button>
     </span>
     <button id="mode" hidden></button>
+    <button class="ol-btn" data-outline title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
   </div>
   <div id="view" class="view"><p class="empty">Soldan bir dosya seç ya da pencereye bir dosya sürükle.</p></div>
  </section>
@@ -61,6 +70,7 @@
   <div class="pane-bar">
     <div class="pane-tabs" data-tabs></div>
     <button class="pane-mode" data-mode hidden></button>
+    <button class="ol-btn" data-outline title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
     <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
   </div>
   <div class="view" data-view tabindex="-1"></div>
@@ -69,6 +79,7 @@
   <div class="pane-bar">
     <div class="pane-tabs" data-tabs></div>
     <button class="pane-mode" data-mode hidden></button>
+    <button class="ol-btn" data-outline title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
     <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
   </div>
   <div class="view" data-view tabindex="-1"></div>
@@ -77,6 +88,7 @@
   <div class="pane-bar">
     <div class="pane-tabs" data-tabs></div>
     <button class="pane-mode" data-mode hidden></button>
+    <button class="ol-btn" data-outline title="Ana hat (Ctrl+Shift+O)" aria-label="Ana hat" aria-pressed="false">☰</button>
     <button class="pane-close" data-close title="Bölmeyi kapat" aria-label="Bölmeyi kapat">×</button>
   </div>
   <div class="view" data-view tabindex="-1"></div>
@@ -84,6 +96,10 @@
  <div id="split-v" class="split-grip v" title="Sürükleyerek genişliği ayarla (çift tık: eşitle)" hidden></div>
  <div id="split-h" class="split-grip h" title="Sürükleyerek yüksekliği ayarla (çift tık: eşitle)" hidden></div>
 </main>
+<div id="outline" hidden>
+  <div class="ol-head"><div id="ol-title"></div><button id="ol-close" title="Ana hattı kapat" aria-label="Ana hattı kapat">×</button></div>
+  <nav id="olist" aria-label="Ana hat"></nav>
+</div>
 <div id="fmt" hidden role="menu" aria-label="Biçimlendirme menüsü">
   <div class="fmt-row">
     <button data-f="bold" title="Kalın — Ctrl+B" aria-label="Kalın" aria-keyshortcuts="Control+B"><b>B</b></button>

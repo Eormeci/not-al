@@ -1,4 +1,6 @@
 // Not Al — sade not uygulaması. Arka uç: dosya işlemleri ve format okuyucular.
+mod takvim;
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -32,7 +34,7 @@ const WELCOME: &str = "# Hoş geldin\n\nYeni notlar varsayılan olarak `.txt` do
 - **Ctrl+F** bu notta ara, **Ctrl+H** bul ve değiştir, **Ctrl+Shift+F** tüm notlarda ara, **Ctrl+Shift+P** komutlar\n\
 - Düzenlerken: **Ctrl+B** kalın, **Ctrl+I** italik, **Ctrl+K** bağlantı, **Ctrl+Shift+B** başlık; diğer biçimler ve ekranı bölme sağ tık menüsünde\n\
 - Resmi yapıştır (Ctrl+V) ya da sürükle-bırak → `ekler/` klasörüne kaydedilir\n\
-- PDF, Word, Excel, CSV, HTML, TXT ve video (MP4, WebM…) dosyalarını pencereye sürükle → klasöre kopyalanır ve açılır\n\
+- Dosya veya klasörü sol taraftaki hedef klasöre sürükleyerek kopyala\n\
 - `[[Başka not]]` yazarak notlar arası bağlantı kur\n\
 - Seçili dosyada **F2** yeniden adlandır, **Delete** sil (`.cop` klasörüne taşınır, **Ctrl+Z** geri alır)\n";
 
@@ -429,13 +431,13 @@ async fn copy_entry(root: String, path: String, dir: String) -> R<String> {
     let name = source.file_name().ok_or("Geçersiz kaynak")?.to_string_lossy().into_owned();
     let destination = unique(target_dir, &name);
     let mut seen = std::collections::HashSet::new();
-    copy_tree(source, &destination, &mut seen)?;
+    copy_tree(source, &destination, &mut seen, false)?;
     Ok(s(&destination))
 }
 
 /// Klasörü içindekilerle birlikte kopyalar. Gizli dosyalar (.cop, geçici dosyalar)
 /// atlanır; sembolik bağ aynı gerçek klasöre ikinci kez girmez (döngü olmaz).
-fn copy_tree(src: &Path, dst: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> R<()> {
+fn copy_tree(src: &Path, dst: &Path, seen: &mut std::collections::HashSet<PathBuf>, external: bool) -> R<()> {
     let meta = fs::metadata(src).map_err(e)?;
     if meta.is_dir() {
         let real = fs::canonicalize(src).map_err(e)?;
@@ -443,12 +445,20 @@ fn copy_tree(src: &Path, dst: &Path, seen: &mut std::collections::HashSet<PathBu
             return Ok(());
         }
         fs::create_dir_all(dst).map_err(e)?;
-        for ent in fs::read_dir(src).map_err(e)?.flatten() {
+        for ent in fs::read_dir(src).map_err(e)? {
+            let ent = ent.map_err(e)?;
+            // Dış klasördeki bağları izleyip klasörün dışından veri kopyalama.
+            if external {
+                let ty = ent.file_type().map_err(e)?;
+                if !ty.is_dir() && !ty.is_file() {
+                    continue;
+                }
+            }
             let name = ent.file_name();
             if name.to_string_lossy().starts_with('.') {
                 continue;
             }
-            copy_tree(&ent.path(), &dst.join(&name), seen)?;
+            copy_tree(&ent.path(), &dst.join(&name), seen, external)?;
         }
     } else {
         fs::copy(src, dst).map_err(e)?;
@@ -484,18 +494,44 @@ async fn restore(from: String, to: String) -> R<String> {
     Ok(s(&dest))
 }
 
-/// Dışarıdan bir dosyayı `dir` içine kopyalar, yeni tam yolu döner.
+/// Klasörler nota eklenmez; dosyalar yalnız düzenleyiciye bırakılınca ek olur.
+#[derive(Serialize, Debug)]
+struct Imported {
+    path: String,
+    dir: bool,
+}
+
 #[tauri::command]
-async fn import_file(src: String, dir: String) -> R<String> {
-    let d = Path::new(&dir);
-    let name = Path::new(&src).file_name().ok_or("geçersiz yol")?.to_string_lossy().into_owned();
-    if fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
-        return Err(format!("Klasörler içe aktarılamaz: {name}"));
-    }
-    fs::create_dir_all(d).map_err(e)?;
-    let dst = unique(d, &name);
-    fs::copy(&src, &dst).map_err(e)?;
-    Ok(s(&dst))
+async fn import_file(src: String, dir: String, attachment: bool) -> R<Imported> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = Path::new(&src);
+        let name = source.file_name().ok_or("Geçersiz kaynak")?.to_string_lossy();
+        let meta = fs::metadata(source).map_err(e)?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err("Yalnız dosya ve klasörler içe aktarılabilir".into());
+        }
+        let mut target = PathBuf::from(dir);
+        if meta.is_dir() {
+            if fs::canonicalize(&target).map_err(e)?.starts_with(fs::canonicalize(source).map_err(e)?) {
+                return Err("Klasör kendi içine kopyalanamaz".into());
+            }
+        } else if attachment {
+            target.push("ekler");
+        }
+        fs::create_dir_all(&target).map_err(e)?;
+
+        // İzleyici yarım dosyayı açmasın. Tamamlanan kopyayı üzerine yazmadan taşı.
+        let stage = unique(&target, ".not-al-import");
+        fs::create_dir(&stage).map_err(e)?;
+        let temp = stage.join("item");
+        let result = copy_tree(source, &temp, &mut Default::default(), true).and_then(|()| {
+            let dest = unique(&target, &name);
+            rename_noreplace(&temp, &dest, "Hedefte aynı adlı bir öğe var")?;
+            Ok(Imported { path: s(&dest), dir: meta.is_dir() })
+        });
+        let _ = fs::remove_dir_all(stage);
+        result
+    }).await.map_err(e)?
 }
 
 /// Yapıştırılan resmi (base64) `dir/ekler/` içine kaydeder.
@@ -1492,6 +1528,14 @@ async fn media_base() -> R<String> {
 }
 
 fn main() {
+    // Zamanlayıcı kipi: arayüz yüklenmeden bakar ve çıkar.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--hatirlat") {
+        if let Some(dir) = args.next() {
+            takvim::run(Path::new(&dir));
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1499,7 +1543,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_vault, list_tree, read_text, write_text, read_bytes, create_note, create_dir,
             rename, move_entry, copy_entry, trash, import_file, save_attachment, render_md, read_sheet,
-            read_docx, search_all, restore, watch_vault, media_base
+            read_docx, search_all, restore, watch_vault, media_base, takvim::calendar_setup
         ])
         .run(tauri::generate_context!())
         .expect("uygulama başlatılamadı");
