@@ -1,5 +1,4 @@
 // Not Al — sade not uygulaması. Arka uç: dosya işlemleri ve format okuyucular.
-mod takvim;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use quick_xml::events::{BytesStart, Event};
@@ -1528,12 +1527,8 @@ async fn media_base() -> R<String> {
 }
 
 fn main() {
-    // Zamanlayıcı kipi: arayüz yüklenmeden bakar ve çıkar.
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == "--hatirlat") {
-        if let Some(dir) = args.next() {
-            takvim::run(Path::new(&dir));
-        }
+    // 0.2.70 ve öncesinin kurduğu zamanlayıcı kalmış olabilir: 5 dakikada bir pencere açmasın.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--hatirlat") {
         return;
     }
     tauri::Builder::default()
@@ -1543,7 +1538,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             default_vault, list_tree, read_text, write_text, read_bytes, create_note, create_dir,
             rename, move_entry, copy_entry, trash, import_file, save_attachment, render_md, read_sheet,
-            read_docx, search_all, restore, watch_vault, media_base, takvim::calendar_setup
+            read_docx, search_all, restore, watch_vault, media_base
         ])
         .run(tauri::generate_context!())
         .expect("uygulama başlatılamadı");

@@ -5,7 +5,6 @@ import {
   KIND, ext, base, dirname, esc, resolve, low, slug, wikiHref, wikify,
   mdLink, mdPath, mdRow, pipeParts, tableCellChange, tableMode, wholeTableDrag,
   csvSep, csvCell, parseCsv, csvDoc, csvText, parseQuery, headingsOf,
-  parsePlans, parsePlanInput, addPlan, removePlan, monthDays, untilPlan,
 } from '../ui/lib.js';
 
 test('yol yardımcıları', () => {
@@ -170,44 +169,6 @@ test('sürüklenen eklerin adındaki #, yüzde ve köşeli ayraçlar bağlantıy
   assert.equal(mdLink('/kasa/ekler/İş #1.png', note), '![](<ekler/İş %231.png>)');
   assert.equal(mdPath('ekler/İş%20%231.png'), 'ekler/İş #1.png');
   assert.equal(mdPath('ekler/%2523.txt'), 'ekler/%23.txt');
-});
-
-test('takvim: plan satırları okunur, diğer satırlar atlanır, sıralanır', () => {
-  const text = '# Takvim\n\n- 2026-12-18 Fatura öde\r\n- 2026-12-17 14:30 Toplantı\n- 2026-02-30 yok\n- 2026-12-17 25:00 x\n- 2026-12-17\n- 2026-12-17 14:30\nmetin\n';
-  assert.deepEqual(parsePlans(text).map(p => [p.day, p.time, p.text]), [
-    ['2026-12-17', '', '25:00 x'], ['2026-12-17', '', '14:30'], ['2026-12-17', '14:30', 'Toplantı'], ['2026-12-18', '', 'Fatura öde'],
-  ]);
-});
-
-test('takvim: girişten saat ve metin ayrılır', () => {
-  assert.deepEqual(parsePlanInput(' 9:05  Spor '), { time: '09:05', text: 'Spor' });
-  assert.deepEqual(parsePlanInput('14.30 Toplantı'), { time: '14:30', text: 'Toplantı' });
-  assert.deepEqual(parsePlanInput('3 elma al'), { time: '', text: '3 elma al' });
-  assert.equal(parsePlanInput('  '), null);
-  assert.throws(() => parsePlanInput('25:00 x'), /Geçersiz saat/);
-  assert.throws(() => parsePlanInput('14:30'), /planı yaz/);
-});
-
-test('takvim: ekleme sıraya koyar, silme yalnız o satırı alır, gerisi aynı kalır', () => {
-  const P = (day, time, text) => ({ day, time, text });
-  let t = addPlan('', P('2026-12-17', '14:30', 'B'));
-  assert.equal(t, '# Takvim\n\n- 2026-12-17 14:30 B\n');
-  t = addPlan(t, P('2026-12-17', '', 'A'));
-  t = addPlan(t + '\nserbest not', P('2026-12-20', '08:00', 'C'));
-  assert.equal(t, '# Takvim\n\n- 2026-12-17 A\n- 2026-12-17 14:30 B\n- 2026-12-20 08:00 C\n\nserbest not\n');
-  assert.equal(removePlan(t, '- 2026-12-17 14:30 B'), '# Takvim\n\n- 2026-12-17 A\n- 2026-12-20 08:00 C\n\nserbest not\n');
-  assert.equal(removePlan(t, '- yok'), null);
-  assert.equal(addPlan('- 2026-12-18 X\r\n', P('2026-12-17', '', 'Y')), '- 2026-12-17 Y\r\n- 2026-12-18 X\r\n');
-});
-
-test('takvim: ay tablosu pazartesi başlar; kalan süre', () => {
-  const d = monthDays(2026, 11);   // 1 Aralık 2026 salı
-  assert.deepEqual([d[0], d[1], d.at(-1), d.length], ['2026-11-30', '2026-12-01', '2027-01-10', 42]);
-  assert.equal(monthDays(2027, 1)[0], '2027-02-01');   // ay pazartesi başlıyor
-  const now = new Date(2026, 11, 17, 14, 18);
-  const u = (day, time) => untilPlan({ day, time }, now);
-  assert.deepEqual([u('2026-12-17', '14:30'), u('2026-12-17', '16:20'), u('2026-12-17', '14:18'), u('2026-12-17', '14:00'), u('2026-12-17', ''), u('2026-12-18', '08:00'), u('2026-12-22', ''), u('2026-12-16', '')],
-    ['12 dk', '2 sa 2 dk', 'şimdi', '', 'bugün', 'yarın', '5 gün', '']);
 });
 
 test('tablo: imleç kaynağı açar, bütün seçim tabloyu seçili gösterir', () => {

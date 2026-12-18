@@ -28,7 +28,6 @@ Ubuntu / Debian (amd64) için. Kurulumdan sonra uygulama menüsünde "Not Al" ol
 - **Bul ve değiştir:** `Ctrl+H` ile notta tek tek ya da hepsini değiştir (tek `Ctrl+Z` ile geri alınır).
 - **Tüm dosyalarda arama:** `Ctrl+Shift+F`. Birden çok kelime (hepsi aynı dosyada), `"tam ifade"`, `-hariç`, `yol:klasör` ve `/düzenli ifade/` desteklenir; ⇄ ile bulunan her yerde değiştirilebilir.
 - **Ana hat:** `Ctrl+Shift+O` ile notun başlıkları kenar çubuğunda; tıklayınca başlığa gider.
-- **Takvim:** `Ctrl+Shift+T` ile kenar çubuğunda. Günü seç, `14:30 Toplantı` yaz, `Enter`. Plandan 10 dakika önce ve vaktinde masaüstü bildirimi gelir; uygulama kapalıyken de çalışır (5 dakikada bir bakan bir systemd kullanıcı zamanlayıcısı). Planlar kasadaki `Takvim.md` dosyasında düz metin olarak durur. Uyarıları kapatmak için: `systemctl --user disable --now not-al-hatirlat.timer`.
 - **Başlık katlama:** başlığın solundaki ▾ ile bölümü katla; sağ tık → *Başlıkları katla / aç*.
 - **Komut paleti:** `Ctrl+Shift+P` ile tüm komutlar ve kısayolları.
 - **Yakınlaştırma:** `Ctrl+tekerlek`.

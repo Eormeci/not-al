@@ -161,9 +161,31 @@ export const CALLOUT = {
 export const calloutOf = type => CALLOUT[type.toLowerCase()] || ['blue', type.charAt(0).toUpperCase() + type.slice(1)];
 const CALLOUT_RE = /^(\s*>\s?)\[!([\w-]+)\][+-]?( ?)(.*)$/;
 
+// Scroll sırasında görünür alan her karede değişir. Dekorasyonları yalnız
+// görünür satırlar için kurmak yerine üstten/alttan bir miktar payla (overscan)
+// kurup kaydırma bu aralığın içindeyken yeniden hesaplamayı atlıyoruz.
+const OVERSCAN_LINES = 80;
+
+function visibleCover(view) {
+  const { state } = view;
+  let folded = false;
+  foldedRanges(state).between(0, state.doc.length, () => { folded = true; return false; });
+  if (folded) return view.visibleRanges;
+  const { doc } = state;
+  return view.visibleRanges.map(({ from, to }) => {
+    const a = Math.max(1, doc.lineAt(from).number - OVERSCAN_LINES);
+    const b = Math.min(doc.lines, doc.lineAt(to).number + OVERSCAN_LINES);
+    return { from: doc.line(a).from, to: doc.line(b).to };
+  });
+}
+
+function coveredBy(cover, ranges) {
+  return ranges.every(({ from, to }) => cover.some(c => c.from <= from && c.to >= to));
+}
+
 // ---------- canlı önizleme ----------
 function livePreview(opts) {
-  const build = view => {
+  const build = (view, ranges = view.visibleRanges) => {
     const { state } = view;
     const doc = state.doc;
     const selection = state.selection.main;
@@ -199,8 +221,9 @@ function livePreview(opts) {
       return p ? on(p.from, p.to) : on(node.from, node.to);
     };
 
-    for (const { from, to } of view.visibleRanges) {
+    for (const { from, to } of ranges) {
       const code = [];                       // kod aralıkları: [[wiki]] burada aranmaz
+      const rangeFirst = doc.lineAt(from).number, rangeLast = doc.lineAt(to).number;
       syntaxTree(state).iterate({
         from, to,
         enter: node => {
@@ -239,7 +262,7 @@ function livePreview(opts) {
               // çitler arasındaki ham kod: "Kopyala" düğmesi bunu kopyalar; şeridi de belirler
               const bodyCode = closed && b > a + 1 ? doc.sliceString(doc.line(a + 1).from, doc.line(b).from - 1) : '';
               const bar = Boolean(lang) || Boolean(bodyCode);
-              for (let l = a; l <= b; l++) {
+              for (let l = Math.max(a, rangeFirst); l <= Math.min(b, rangeLast); l++) {
                 const ln = doc.line(l);
                 let cls = 'cm-codeblock' + (l === a ? ' cm-cb-first' : '') + (l === b ? ' cm-cb-last' : '');
                 if (closed && (l === a || l === b)) {
@@ -269,11 +292,11 @@ function livePreview(opts) {
               const head = doc.line(a);
               const cm = node.node.parent?.name !== 'Blockquote' && CALLOUT_RE.exec(head.text);
               if (!cm) {
-                for (let l = a; l <= b; l++) out.push(Decoration.line({ class: 'cm-quote' }).range(doc.line(l).from));
+                for (let l = Math.max(a, rangeFirst); l <= Math.min(b, rangeLast); l++) out.push(Decoration.line({ class: 'cm-quote' }).range(doc.line(l).from));
                 return;
               }
               const [color, label] = calloutOf(cm[2]);
-              for (let l = a; l <= b; l++) {
+              for (let l = Math.max(a, rangeFirst); l <= Math.min(b, rangeLast); l++) {
                 out.push(Decoration.line({
                   class: `cm-callout cm-co-${color}` + (l === a ? ' cm-co-title' : '') + (l === b ? ' cm-co-last' : ''),
                 }).range(doc.line(l).from));
@@ -378,7 +401,10 @@ function livePreview(opts) {
   };
 
   return ViewPlugin.fromClass(class {
-    constructor(view) { this.decorations = build(view); }
+    constructor(view) {
+      this.cover = visibleCover(view);
+      this.decorations = build(view, this.cover);
+    }
     update(u) {
       const before = u.startState.selection.main;
       const after = u.state.selection.main;
@@ -386,10 +412,13 @@ function livePreview(opts) {
         u.state.doc.lineAt(before.from).number !== u.state.doc.lineAt(after.from).number ||
         u.state.doc.lineAt(before.to).number !== u.state.doc.lineAt(after.to).number
       );
-      if (u.docChanged || u.viewportChanged || activeLinesChanged || u.focusChanged ||
-          syntaxTree(u.startState) !== syntaxTree(u.state) ||     // arka plan ayrıştırması ilerledi
-          u.transactions.some(tr => tr.effects.some(e => e.is(refresh)))) {
-        this.decorations = build(u.view);
+      const force = u.docChanged || activeLinesChanged || u.focusChanged ||
+        foldedRanges(u.startState) !== foldedRanges(u.state) ||
+        syntaxTree(u.startState) !== syntaxTree(u.state) ||     // arka plan ayrıştırması ilerledi
+        u.transactions.some(tr => tr.effects.some(e => e.is(refresh)));
+      if (force || (u.viewportChanged && !coveredBy(this.cover, u.view.visibleRanges))) {
+        this.cover = visibleCover(u.view);
+        this.decorations = build(u.view, this.cover);
       }
     }
   }, {
@@ -863,10 +892,10 @@ class FoldWidget extends WidgetType {
   ignoreEvent() { return true; }
 }
 
-function foldButtons(view) {
+function foldButtons(view, ranges = view.visibleRanges) {
   const deco = [];
   const { state } = view;
-  for (const { from, to } of view.visibleRanges) {
+  for (const { from, to } of ranges) {
     syntaxTree(state).iterate({
       from, to,
       enter: node => {
@@ -894,10 +923,17 @@ const headingFold = [
     },
   }),
   ViewPlugin.fromClass(class {
-    constructor(view) { this.decorations = foldButtons(view); }
+    constructor(view) {
+      this.cover = visibleCover(view);
+      this.decorations = foldButtons(view, this.cover);
+    }
     update(u) {
-      if (u.docChanged || u.viewportChanged || foldedRanges(u.startState) !== foldedRanges(u.state)
-          || syntaxTree(u.startState) !== syntaxTree(u.state)) this.decorations = foldButtons(u.view);
+      const force = u.docChanged || foldedRanges(u.startState) !== foldedRanges(u.state)
+        || syntaxTree(u.startState) !== syntaxTree(u.state);
+      if (force || (u.viewportChanged && !coveredBy(this.cover, u.view.visibleRanges))) {
+        this.cover = visibleCover(u.view);
+        this.decorations = foldButtons(u.view, this.cover);
+      }
     }
   }, { decorations: v => v.decorations }),
 ];

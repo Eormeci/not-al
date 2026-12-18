@@ -1,6 +1,6 @@
 [package]
 name = "not-al"
-version = "0.2.69"
+version = "0.2.72"
 edition = "2021"
 
 [build-dependencies]
@@ -19,7 +19,7 @@ quick-xml = "0.37"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 base64 = "0.22"
 notify = "8"
-chrono = { version = "0.4", default-features = false, features = ["alloc", "clock", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 encoding_rs = "0.8"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 

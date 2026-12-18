@@ -1,7 +1,7 @@
 // Not Al — arayüz. Framework yok, sadece düz JS.
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
-import { HIGHLIGHT, KIND, addPlan, base, csvDoc, csvText, dayKey, dirname, esc, ext, headingsOf, keyDate, low, mdLink, mdPath, mdRow, monthDays, parsePlanInput, parsePlans, parseQuery, removePlan, resolve, slug, untilPlan, wikiHref, wikify } from './lib.js';
+import { HIGHLIGHT, KIND, base, csvDoc, csvText, dirname, esc, ext, headingsOf, low, mdLink, mdPath, mdRow, parseQuery, resolve, slug, wikiHref, wikify } from './lib.js';
 import { createEditor, calloutOf } from './vendor/editor.js';
 
 const T = window.__TAURI__;
@@ -134,11 +134,10 @@ async function loadTree() {
 let treeReload = 0;
 const vaultChanges = T.event.listen('vault-changed', () => {
   clearTimeout(treeReload);
-  treeReload = setTimeout(() => { loadTree().catch(() => {}); refreshCalendar(); }, 250);
+  treeReload = setTimeout(() => { loadTree().catch(() => {}); }, 250);
 });
 addEventListener('focus', () => {
   if (root) loadTree().catch(() => {});
-  refreshCalendar();
   (async () => {
     for (const note of paneNotes()) await syncFromDisk(note);
   })().catch(() => {});
@@ -165,27 +164,30 @@ function renderTree() {
   updateTreeSelection();
 }
 
-function build(list, q, depth) {
+function build(list, q, depth, boxed = false) {
   const frag = document.createDocumentFragment();
   for (const e of list) {
     if (e.dir) {
       const isOpen = !!q || openDirs.has(e.path);
-      const kids = isOpen ? build(e.children, q, depth + 1) : null;
+      const kids = isOpen ? build(e.children, q, depth + 1, true) : null;
       if (q && !kids.childNodes.length) continue;
-      frag.append(row(e, depth, isOpen));
+      frag.append(row(e, depth, isOpen, boxed || isOpen));
       if (isOpen) frag.append(kids);
+      // açık üst klasör, içindekilerle birlikte tek kutu
+      if (isOpen && !depth) frag.lastChild.classList.add('box-end');
     } else {
       if (q && !e.name.toLocaleLowerCase('tr').includes(q)) continue;
-      frag.append(row(e, depth));
+      frag.append(row(e, depth, false, boxed));
     }
   }
   return frag;
 }
 
-function row(e, depth, isOpen) {
+function row(e, depth, isOpen, boxed) {
   const d = document.createElement('div');
-  d.className = 'row' + (e.dir ? ' dir' : '') + (isOpen ? ' open' : '');
-  d.style.paddingLeft = 10 + depth * 14 + 'px';
+  d.className = 'row' + (e.dir ? ' dir' : '') + (isOpen ? ' open' : '')
+    + (boxed ? ' boxed' : '') + (boxed && !depth ? ' box-start' : '');
+  d.style.paddingLeft = 10 + depth * 18 + 'px';
   d.dataset.path = e.path;
   d.dataset.dir = e.dir ? '1' : '';
   d.dataset.color = folderColors.get(e.path) || '';
@@ -648,8 +650,6 @@ async function setRoot(dir) {
     if (root === dir) await invoke('watch_vault', { root: dir });
   } catch (err) { console.warn('izleme:', err); }
   await loadTree();
-  setupReminders(dir);
-  refreshCalendar();
 }
 
 // ---------- kaydetme ----------
@@ -688,7 +688,6 @@ function flushNote(note) {
       say('Kaydedilemedi: ' + e, 0);
     } finally {
       if (queuedSaves.get(path) === save) queuedSaves.delete(path);
-      if (path === calPath()) refreshCalendar();
     }
   });
   return pendingWrite;
@@ -3196,7 +3195,6 @@ let gsSeq = 0, gsTimer = 0;
 function openGlobalSearch() {
   setSideCollapsed(false);
   setOutlineShown(false);
-  setCalendarShown(false);
   document.body.classList.add('gsearch');
   gsEl.hidden = false;
   const ta = edOf();
@@ -3416,7 +3414,6 @@ function setOutlineShown(on) {
   for (const b of outlineBtns) b.setAttribute('aria-pressed', String(on));
   store.set('outline', on ? '1' : '0');
   if (on) {
-    setCalendarShown(false);
     if (!gsEl.hidden) { ++gsSeq; gsEl.hidden = true; document.body.classList.remove('gsearch'); }
     renderOutline();
   }
@@ -3501,210 +3498,6 @@ function toggleFoldAll() {
   if (ta.view.dom.querySelector('.cm-fold-closed')) ta.unfoldAll(); else ta.foldAll();
 }
 
-// ---------- takvim (Ctrl+Shift+T) ----------
-// Planlar kasadaki Takvim.md'de durur. Masaüstü uyarılarını systemd zamanlayıcısı verir (takvim.rs).
-const calEl = $('#calendar'), calGridEl = $('#cal-grid'), calListEl = $('#cal-list'), calInEl = $('#cal-in'), calMsgEl = $('#cal-msg'), calBtn = $('#cal-btn');
-const calPath = () => root + '/Takvim.md';
-let plans = [];
-let calDay = dayKey(new Date());     // seçili gün
-let calMonth = calDay.slice(0, 7);   // görünen ay
-let calEdit = null;                  // düzenlenen plan
-let calGone = null;                  // son silinen plan (geri al)
-let calTimer = 0, calSeq = 0;
-
-const setupReminders = dir => invoke('calendar_setup', { root: dir })
-  .catch(e => say('Takvim uyarıları kurulamadı: ' + e, 0));
-
-function setCalendarShown(on) {
-  calEl.hidden = !on;
-  document.body.classList.toggle('calendar', on);
-  calBtn.setAttribute('aria-pressed', String(on));
-  clearInterval(calTimer);
-  if (!on) return;
-  setOutlineShown(false);
-  if (!gsEl.hidden) { ++gsSeq; gsEl.hidden = true; document.body.classList.remove('gsearch'); }
-  calTimer = setInterval(renderCalendar, 30000);   // "12 dk" yazıları; yalnız panel açıkken
-  calTo(dayKey(new Date()));
-  refreshCalendar();
-}
-
-function toggleCalendar() {
-  const on = calEl.hidden || document.body.classList.contains('noside');
-  setSideCollapsed(false);
-  setCalendarShown(on);
-  if (on) calInEl.focus();
-}
-
-// Açık ve kaydedilmemiş olabilir: önce düzenleyicideki metin.
-async function calText() {
-  const path = calPath();
-  const open = paneNotes().find(n => n.path === path && n.ed);
-  if (open) return open.ed.value;
-  if (!flat().includes(path)) {
-    await loadTree();
-    if (!flat().includes(path)) return '';
-  }
-  return invoke('read_text', { path });
-}
-
-async function refreshCalendar() {
-  if (calEl.hidden || !root) return;
-  const seq = ++calSeq;
-  let text;
-  try { text = await calText(); } catch (e) { if (seq === calSeq) calSay('Takvim okunamadı: ' + e); return; }
-  if (seq !== calSeq) return;
-  plans = parsePlans(text);
-  renderCalendar();
-}
-
-function calSay(msg) { calMsgEl.textContent = msg; calMsgEl.hidden = !msg; }
-
-// Değişiklikler sırayla, her seferinde dosyanın güncel hâline uygulanır.
-let calQueue = Promise.resolve();
-function changeCalendar(fn) {
-  const job = calQueue.then(async () => {
-    const path = calPath(), dir = root;
-    await flush();
-    if (failedSaves.has(path)) throw new Error('Takvim.md kaydedilemiyor');
-    const text = await calText();
-    const next = fn(text);
-    const open = paneNotes().find(n => n.path === path && n.ed);
-    if (open) {
-      open.ed.view.dispatch({ changes: { from: 0, to: open.ed.value.length, insert: next }, userEvent: 'input.calendar' });
-      await flush();
-      if (failedSaves.has(path)) throw new Error('Takvim.md kaydedilemedi');
-    } else {
-      await invoke('write_text', { path, content: next });
-      for (const note of paneNotes()) if (note.path === path) await syncFromDisk(note);
-    }
-    if (!text) await loadTree();
-    await setupReminders(dir);
-    await refreshCalendar();
-  });
-  calQueue = job.catch(() => {});
-  return job;
-}
-
-function calTo(day) {
-  calDay = day;
-  calMonth = day.slice(0, 7);
-  calEdit = null;
-  calInEl.value = '';
-  calSay('');
-  renderCalendar();
-}
-
-function calShift(d) {
-  const [y, m] = calMonth.split('-').map(Number);
-  calMonth = dayKey(new Date(y, m - 1 + d, 1)).slice(0, 7);
-  renderCalendar();
-}
-
-function renderCalendar() {
-  if (calEl.hidden) return;
-  calToday();
-  const [y, m] = calMonth.split('-').map(Number);
-  $('#cal-title').textContent = new Date(y, m - 1, 1).toLocaleDateString('tr', { month: 'long', year: 'numeric' });
-  const today = dayKey(new Date()), busy = new Set(plans.map(p => p.day));
-  calGridEl.innerHTML = ['Pt', 'Sa', 'Ça', 'Pe', 'Cu', 'Ct', 'Pz'].map(d => `<span>${d}</span>`).join('')
-    + monthDays(y, m - 1).map(k => {
-      const cls = [k.slice(0, 7) !== calMonth && 'out', k === today && 'today', k === calDay && 'sel', busy.has(k) && 'busy'].filter(Boolean).join(' ');
-      return `<button data-day="${k}" class="${cls}" aria-pressed="${k === calDay}">${+k.slice(8)}</button>`;
-    }).join('');
-  renderPlans();
-}
-
-const planRow = (p, now, withDay) => {
-  const left = untilPlan(p, now);
-  const day = withDay ? keyDate(p.day).toLocaleDateString('tr', { day: 'numeric', month: 'short' }) + ' ' : '';
-  return `<div class="cal-plan${left ? '' : ' past'}${p.raw === calEdit?.raw ? ' edit' : ''}" data-i="${plans.indexOf(p)}" title="${esc(p.text)}">
-    <button class="cal-open"><span class="t">${day}${p.time || (withDay ? '' : 'gün boyu')}</span><span class="x">${esc(p.text)}</span>${left && (withDay || p.time) ? `<small>${left}</small>` : ''}</button>
-    ${withDay ? '' : '<button class="cal-del" title="Planı sil" aria-label="Planı sil">×</button>'}</div>`;
-};
-
-function renderPlans() {
-  if (calEl.hidden) return;
-  const now = new Date();
-  $('#cal-day').textContent = keyDate(calDay).toLocaleDateString('tr', { day: 'numeric', month: 'long', weekday: 'long' });
-  const mine = plans.filter(p => p.day === calDay);
-  const next = plans.filter(p => p.day !== calDay && untilPlan(p, now)).slice(0, 5);
-  calListEl.innerHTML = (mine.map(p => planRow(p, now, false)).join('') || '<div class="cal-empty">Bu gün için plan yok.</div>')
-    + (calGone ? `<button id="cal-undo">Geri al: ${esc(calGone.text)}</button>` : '')
-    + (next.length ? '<div class="cal-sub">Yaklaşan</div>' + next.map(p => planRow(p, now, true)).join('') : '');
-}
-
-// simgede bugünün günü yazar
-const calToday = () => { calBtn.firstElementChild.textContent = new Date().getDate(); };
-calToday();
-addEventListener('focus', calToday);
-calBtn.onclick = toggleCalendar;
-$('#cal-prev').onclick = () => calShift(-1);
-$('#cal-next').onclick = () => calShift(1);
-$('#cal-title').onclick = () => calTo(dayKey(new Date()));
-calGridEl.addEventListener('click', ev => {
-  const day = ev.target.closest('[data-day]')?.dataset.day;
-  if (!day) return;
-  // plan düzenlenirken başka güne tıklamak onu o güne taşır (Enter ile kaydedilir)
-  if (calEdit) { calDay = day; calMonth = day.slice(0, 7); renderCalendar(); } else calTo(day);
-  calInEl.focus();
-});
-calListEl.addEventListener('click', ev => {
-  if (ev.target.closest('#cal-undo')) {
-    const p = calGone;
-    calGone = null;
-    changeCalendar(t => addPlan(t, p)).catch(e => calSay(String(e.message || e)));
-    return;
-  }
-  const p = plans[ev.target.closest('.cal-plan')?.dataset.i];
-  if (!p) return;
-  if (ev.target.closest('.cal-del')) {
-    if (calEdit?.raw === p.raw) { calEdit = null; calInEl.value = ''; }
-    changeCalendar(t => {
-      const next = removePlan(t, p.raw);
-      if (next === null) throw new Error('Plan dosyada bulunamadı');
-      calGone = p;
-      return next;
-    }).catch(e => { calSay(String(e.message || e)); refreshCalendar(); });
-    return;
-  }
-  // tıkla: günü aç, planı kutuda düzenle
-  calTo(p.day);
-  calEdit = p;
-  calInEl.value = (p.time ? p.time + ' ' : '') + p.text;
-  renderPlans();
-  calInEl.focus();
-});
-calInEl.addEventListener('input', () => calSay(''));
-calInEl.addEventListener('keydown', async ev => {
-  if (ev.isComposing) return;
-  if (ev.key === 'Escape') {
-    ev.preventDefault(); ev.stopPropagation();
-    if (calInEl.value || calEdit) calTo(calDay);
-    else { setCalendarShown(false); edOf()?.focus(); }
-  } else if (ev.key === 'Enter') {
-    ev.preventDefault();
-    const value = calInEl.value, old = calEdit;
-    try {
-      const p = parsePlanInput(value);
-      if (!p) return;
-      p.day = calDay;
-      // kutu hemen boşalsın: hızlı ikinci Enter aynı planı bir daha eklemesin
-      calInEl.value = '';
-      calEdit = null;
-      await changeCalendar(t => {
-        const rest = old ? removePlan(t, old.raw) : t;
-        if (rest === null) throw new Error('Plan dosyada bulunamadı');
-        return addPlan(rest, p);
-      });
-      calGone = null;
-      renderPlans();
-    } catch (e) {
-      if (!calInEl.value) { calInEl.value = value; calEdit = old; }
-      calSay(String(e.message || e));
-    }
-  }
-});
-
 // ---------- komut paleti (Ctrl+Shift+P) ----------
 const paletteEl = $('#palette'), pqEl = $('#pq'), plistEl = $('#plist');
 const inEditor = () => Boolean(edOf());
@@ -3714,13 +3507,12 @@ const fmtCmd = (name, f, key = '', arg) => ({ group: 'Biçim', name, key, when: 
 const COMMANDS = [
   { name: 'Yeni not', key: 'Ctrl+N', run: () => newNote() },
   { name: 'Yeni klasör', run: () => newDir() },
-  { name: 'Dosya ara', key: 'Ctrl+P', run: () => { setSideCollapsed(false); setCalendarShown(false); filterEl.focus(); filterEl.select(); } },
+  { name: 'Dosya ara', key: 'Ctrl+P', run: () => { setSideCollapsed(false); filterEl.focus(); filterEl.select(); } },
   { name: 'Bu dosyada ara', key: 'Ctrl+F', when: hasFile, run: openFind },
   { name: 'Bul ve değiştir', key: 'Ctrl+H', when: hasFile, run: openReplace },
   { name: 'Tüm dosyalarda ara', key: 'Ctrl+Shift+F', run: openGlobalSearch },
   { name: 'Tüm dosyalarda değiştir', run: () => { openGlobalSearch(); if (grRow.hidden) grToggle.click(); } },
   { name: 'Ana hat', key: 'Ctrl+Shift+O', run: toggleOutline },
-  { name: 'Takvim', key: 'Ctrl+Shift+T', run: toggleCalendar },
   { name: 'Düzenle / önizle', key: 'Ctrl+E', when: () => focusedNote()?.kind === 'md', run: () => toggleMode() },
   { name: 'Kenar çubuğunu aç / kapat', key: 'Ctrl+\\', run: () => setSideCollapsed(!document.body.classList.contains('noside')) },
   { group: 'Katlama', name: 'Bu başlığı katla / aç', when: inMd, run: () => edOf().toggleFold() },
@@ -3887,14 +3679,13 @@ document.addEventListener('keydown', ev => {
   if (mod && ev.shiftKey && k === 'f') { ev.preventDefault(); openGlobalSearch(); }
   else if (mod && ev.shiftKey && k === 'p') { ev.preventDefault(); if (paletteEl.hidden) openPalette(); else closePalette(); }
   else if (mod && ev.shiftKey && k === 'o') { ev.preventDefault(); toggleOutline(); }
-  else if (mod && ev.shiftKey && k === 't') { ev.preventDefault(); toggleCalendar(); }
   else if (mod && !ev.shiftKey && k === 'h' && !ev.defaultPrevented) { ev.preventDefault(); openReplace(); }
   else if (mod && k === 'f' && !ev.defaultPrevented) { ev.preventDefault(); openFind(); }
   else if (ev.key === 'Escape' && !fmtEl.hidden) hideFmt();
   else if (ev.key === 'Escape' && !findEl.hidden && !ev.defaultPrevented) closeFind();
   else if (mod && k === 'n') { ev.preventDefault(); newNote().catch(e => say(String(e), 0)); }
   else if (mod && k === 'e') { ev.preventDefault(); toggleMode(); }
-  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); setCalendarShown(false); filterEl.focus(); filterEl.select(); }
+  else if (mod && (k === 'p' || k === 'o')) { ev.preventDefault(); setSideCollapsed(false); filterEl.focus(); filterEl.select(); }
   else if (mod && ev.key === '\\') { ev.preventDefault(); setSideCollapsed(!document.body.classList.contains('noside')); }
   else if (mod && k === 's') { ev.preventDefault(); flush(); }
   else if (mod && k === 'c' && !typing && !ev.target.closest?.('#workspace') && !String(getSelection())) { ev.preventDefault(); copyEntry(); }
